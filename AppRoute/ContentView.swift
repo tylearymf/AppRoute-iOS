@@ -96,6 +96,8 @@ struct ContentView: View {
     @State private var lastDisconnectErrorText = "无"
     @State private var mdmProviderId = "-"
     @State private var mdmManagers: [NEAppProxyProviderManager] = []
+    @State private var systemOnDemandEnabled = false
+    @State private var isTogglingMaster = false
     @State private var toastMessage: String?
 
     // Single unified sheet coordinator (prevents multi-.sheet UIKit presentation crashes)
@@ -157,6 +159,14 @@ struct ContentView: View {
             .onAppear { refreshAll() }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active { refreshAll() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { notification in
+                if let connection = notification.object as? NEVPNConnection {
+                    vpnStatus = connection.status
+                } else if let status = mdmManagers.first?.connection.status {
+                    vpnStatus = status
+                }
+                updateManagerStatusSummary()
             }
             .task {
                 while !Task.isCancelled {
@@ -500,7 +510,15 @@ struct ContentView: View {
     }
 
     private var heroCard: some View {
-            GlassCard(cornerRadius: 20, padding: 18) {
+        let masterBinding = Binding<Bool>(
+            get: { config.isEnabled },
+            set: { newValue in
+                guard newValue != config.isEnabled else { return }
+                setMasterEnabled(newValue)
+            }
+        )
+
+        return GlassCard(cornerRadius: 20, padding: 18) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     GlassPill(text: statusBadgeText, color: statusColor, icon: "circle.fill")
@@ -510,22 +528,45 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                HStack(alignment: .center, spacing: 16) {
+                HStack(alignment: .center, spacing: 14) {
                     Image(systemName: statusIcon)
-                        .font(.system(size: 30, weight: .regular))
+                        .font(.system(size: 28, weight: .regular))
                         .foregroundStyle(statusColor)
                         .frame(width: 48, height: 48)
                         .background(statusColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("应用分流引擎")
+                        Text("AppRoute 总开关")
                             .font(.headline)
-                        Text(managerStatusText)
+                        Text(masterSubtitleText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: masterBinding)
+                        .labelsHidden()
+                        .tint(GlassTheme.mint)
+                        .disabled(isTogglingMaster)
+                        .accessibilityLabel("AppRoute 总开关")
+                }
+
+                if !config.isEnabled && systemOnDemandEnabled {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text("检测到系统「按需连接」仍开启（受 MDM 锁定）。当前已停止代理并改为直连透传；如需彻底放行流量（例如改用其他 VPN），请到「设置 → VPN → AppRoute」关闭一次按需连接，之后仅用上方总开关即可一键启停。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 HStack(spacing: 10) {
@@ -534,10 +575,16 @@ struct ContentView: View {
                     metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.accent)
                 }
 
-                if !mdmManagers.isEmpty {
+                if mdmManagers.isEmpty {
+                    Button { activeSheet = .diagnostics } label: {
+                        Label("查看环境自检与接入指引", systemImage: "checkmark.shield.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .glassButton(prominent: true, tint: GlassTheme.accent)
+                } else if config.isEnabled {
                     HStack(spacing: 10) {
                         Button { testStartTunnel() } label: {
-                            Label("唤醒扩展", systemImage: "bolt.fill")
+                            Label(vpnStatus == .connected ? "重新连接" : "唤醒扩展", systemImage: "bolt.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .glassButton(prominent: true, tint: GlassTheme.accent)
@@ -549,11 +596,9 @@ struct ContentView: View {
                         .glassButton(prominent: false, tint: GlassTheme.accent)
                     }
                 } else {
-                    Button { activeSheet = .diagnostics } label: {
-                        Label("查看环境自检与接入指引", systemImage: "checkmark.shield.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .glassButton(prominent: true, tint: GlassTheme.accent)
+                    Text("打开上方总开关后，分流规则与代理内核才会生效。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -589,6 +634,27 @@ struct ContentView: View {
                         .labelStyle(.titleAndIcon)
                 }
                 .glassButton(prominent: true, tint: GlassTheme.accent)
+            }
+
+            if !config.isEnabled {
+                GlassCard(padding: 14, tint: .orange) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "power.circle")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AppRoute 总开关已关闭")
+                                .font(.subheadline.weight(.semibold))
+                            Text("当前分流规则暂不生效，开启总开关后立即启用。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("开启") { setMasterEnabled(true) }
+                            .font(.caption.weight(.semibold))
+                            .glassButton(prominent: true, tint: GlassTheme.mint)
+                    }
+                }
             }
 
             GlassCard {
@@ -1150,6 +1216,8 @@ struct ContentView: View {
 
                         GlassCard {
                             VStack(spacing: 14) {
+                                diagnosticRow(label: "AppRoute 总开关", value: config.isEnabled ? "已开启 ✅" : "已关闭")
+                                diagnosticRow(label: "系统按需连接 (On-Demand)", value: systemOnDemandEnabled ? "已开启" : "已关闭", isAlert: !config.isEnabled && systemOnDemandEnabled)
                                 diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
                                 diagnosticRow(label: "App Group 共享", value: appGroupOK ? "正常 ✅" : "失败 ❌", isAlert: !appGroupOK)
                                 diagnosticRow(label: "当前 App Group", value: AppRouteConstants.appGroupId, isMono: true)
@@ -1304,7 +1372,7 @@ struct ContentView: View {
         if upper.isEmpty || upper == "DIRECT" || upper == "DIRECT-ONLY" || upper.hasPrefix("DIRECT ") || upper.hasPrefix("DIRECT(") {
             return false
         }
-        if upper == "PING" || upper == "RELOAD" || upper == "SING-BOX" || upper == "STOP" || upper == "ERROR" {
+        if upper == "PING" || upper == "RELOAD" || upper == "SING-BOX" || upper == "STOP" || upper == "ERROR" || upper == "STANDBY" {
             return false
         }
         return true
@@ -1321,29 +1389,61 @@ struct ContentView: View {
         !appexPresent || !appGroupOK || lastDisconnectErrorText != "无"
     }
 
+    private var masterSubtitleText: String {
+        if !config.isEnabled {
+            if mdmManagers.isEmpty {
+                return "已关闭 · 待安装 MDM 描述文件"
+            }
+            if vpnStatus == .connected && systemOnDemandEnabled {
+                return "已关闭 · 扩展处于纯直连透传待机"
+            }
+            return "已关闭 · 应用走系统默认网络"
+        }
+        return managerStatusText
+    }
+
     private var statusBadgeText: String {
+        if mdmManagers.isEmpty {
+            return "待配置 MDM"
+        }
+        if !config.isEnabled {
+            return "已关闭"
+        }
         switch vpnStatus {
         case .connected: return "运行中"
         case .connecting, .reasserting: return "连接中"
-        case .disconnected: return mdmManagers.isEmpty ? "待配置 MDM" : "按需待机"
+        case .disconnecting: return "停止中"
+        case .disconnected: return systemOnDemandEnabled ? "按需待机" : "已开启"
         default: return "未就绪"
         }
     }
 
     private var statusColor: Color {
+        if mdmManagers.isEmpty {
+            return .orange
+        }
+        if !config.isEnabled {
+            return .secondary
+        }
         switch vpnStatus {
         case .connected: return GlassTheme.mint
-        case .connecting, .reasserting: return .orange
-        case .disconnected: return mdmManagers.isEmpty ? .orange : GlassTheme.accent
+        case .connecting, .reasserting, .disconnecting: return .orange
+        case .disconnected: return GlassTheme.accent
         default: return .gray
         }
     }
 
     private var statusIcon: String {
+        if mdmManagers.isEmpty {
+            return "exclamationmark.shield"
+        }
+        if !config.isEnabled {
+            return "power.circle"
+        }
         switch vpnStatus {
         case .connected: return "shield.lefthalf.filled.badge.checkmark"
-        case .connecting, .reasserting: return "arrow.triangle.2.circlepath"
-        case .disconnected: return mdmManagers.isEmpty ? "exclamationmark.shield" : "bolt.shield.fill"
+        case .connecting, .reasserting, .disconnecting: return "arrow.triangle.2.circlepath"
+        case .disconnected: return "bolt.shield.fill"
         default: return "shield"
         }
     }
@@ -1382,7 +1482,7 @@ struct ContentView: View {
     private func logBadgeColor(_ route: String) -> Color {
         let upper = route.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if upper.contains("ERROR") { return GlassTheme.coral }
-        if upper == "DIRECT" || upper == "DIRECT-ONLY" || upper.hasPrefix("DIRECT ") || upper.hasPrefix("DIRECT(") || upper == "STOP" {
+        if upper == "DIRECT" || upper == "DIRECT-ONLY" || upper.hasPrefix("DIRECT ") || upper.hasPrefix("DIRECT(") || upper == "STOP" || upper == "STANDBY" {
             return .secondary
         }
         if upper == "PING" || upper == "RELOAD" || upper == "SING-BOX" { return GlassTheme.mint }
@@ -1527,10 +1627,11 @@ struct ContentView: View {
                     managerStatusText = "权限正常 ✅（待安装 MDM 描述文件）"
                     mdmProviderId = "-"
                     vpnStatus = .disconnected
+                    systemOnDemandEnabled = false
                 } else {
                     vpnStatus = list.first?.connection.status ?? .disconnected
-                    let states = list.map { "\($0.localizedDescription ?? "Per-App"): \(statusName($0.connection.status))" }
-                    managerStatusText = states.joined(separator: " | ")
+                    systemOnDemandEnabled = list.first?.isOnDemandEnabled ?? false
+                    updateManagerStatusSummary()
                     if let proto = list.first?.protocolConfiguration as? NETunnelProviderProtocol {
                         mdmProviderId = proto.providerBundleIdentifier ?? "(未指定)"
                     }
@@ -1549,7 +1650,122 @@ struct ContentView: View {
         }
     }
 
+    private func updateManagerStatusSummary() {
+        guard !mdmManagers.isEmpty else { return }
+        let states = mdmManagers.map { "\($0.localizedDescription ?? "Per-App"): \(statusName($0.connection.status))" }
+        managerStatusText = states.joined(separator: " | ")
+    }
+
+    private func setMasterEnabled(_ enabled: Bool) {
+        guard !isTogglingMaster else { return }
+        isTogglingMaster = true
+        config.isEnabled = enabled
+        appGroupOK = AppRouteStore.shared.saveConfig(config)
+
+        guard let manager = mdmManagers.first else {
+            isTogglingMaster = false
+            showToast(enabled ? "总开关已开启（待安装 MDM 描述文件后生效）" : "总开关已关闭")
+            return
+        }
+
+        if enabled {
+            manager.loadFromPreferences { loadErr in
+                DispatchQueue.main.async {
+                    if loadErr == nil {
+                        systemOnDemandEnabled = manager.isOnDemandEnabled
+                    }
+                    let startTunnel: () -> Void = {
+                        if manager.connection.status == .connected {
+                            notifyProvider(changedBundleId: "__master_on__", quiet: false)
+                            isTogglingMaster = false
+                            return
+                        }
+                        do {
+                            try manager.connection.startVPNTunnel()
+                            showToast("总开关已开启，正在启动分流引擎…")
+                        } catch {
+                            let ns = error as NSError
+                            lastDisconnectErrorText = "[\(ns.domain):\(ns.code)] \(ns.localizedDescription)"
+                            showToast("启动失败: \(error.localizedDescription)")
+                        }
+                        isTogglingMaster = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            refreshAll()
+                        }
+                    }
+
+                    if !manager.isEnabled {
+                        manager.isEnabled = true
+                        manager.saveToPreferences { _ in
+                            DispatchQueue.main.async {
+                                startTunnel()
+                            }
+                        }
+                    } else {
+                        startTunnel()
+                    }
+                }
+            }
+        } else {
+            let stopTunnelAndDisableOnDemand: () -> Void = {
+                manager.loadFromPreferences { _ in
+                    DispatchQueue.main.async {
+                        if manager.isOnDemandEnabled {
+                            manager.isOnDemandEnabled = false
+                            manager.saveToPreferences { saveErr in
+                                DispatchQueue.main.async {
+                                    manager.connection.stopVPNTunnel()
+                                    if saveErr == nil {
+                                        systemOnDemandEnabled = false
+                                        showToast("总开关已关闭，已停止 VPN 与按需连接")
+                                    } else {
+                                        manager.loadFromPreferences { _ in
+                                            DispatchQueue.main.async {
+                                                systemOnDemandEnabled = manager.isOnDemandEnabled
+                                                if systemOnDemandEnabled {
+                                                    showToast("总开关已关闭，已切为直连透传")
+                                                } else {
+                                                    showToast("总开关已关闭，已停止应用分流")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    isTogglingMaster = false
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                        refreshAll()
+                                    }
+                                }
+                            }
+                        } else {
+                            systemOnDemandEnabled = false
+                            manager.connection.stopVPNTunnel()
+                            showToast("总开关已关闭，已停止应用分流")
+                            isTogglingMaster = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                refreshAll()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if manager.connection.status == .connected,
+               let session = manager.connection as? NETunnelProviderSession {
+                try? session.sendProviderMessage(Data("__master_off__".utf8)) { _ in }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    stopTunnelAndDisableOnDemand()
+                }
+            } else {
+                stopTunnelAndDisableOnDemand()
+            }
+        }
+    }
+
     private func testStartTunnel() {
+        guard config.isEnabled else {
+            showToast("请先打开 AppRoute 总开关")
+            return
+        }
         guard let manager = mdmManagers.first else { return }
         do {
             try manager.connection.startVPNTunnel()
@@ -1566,6 +1782,10 @@ struct ContentView: View {
 
     private func persistAndNotify(changedBundleId: String?, quiet: Bool = false) {
         appGroupOK = AppRouteStore.shared.saveConfig(config)
+        if !config.isEnabled && vpnStatus != .connected {
+            if !quiet { showToast("配置已保存（开启总开关后生效）") }
+            return
+        }
         notifyProvider(changedBundleId: changedBundleId ?? "", quiet: quiet)
     }
 
@@ -1608,6 +1828,10 @@ struct ContentView: View {
     }
 
     private func probeAllExits() {
+        guard config.isEnabled else {
+            showToast("请先开启总开关后再验证出口")
+            return
+        }
         guard mdmManagers.first?.connection != nil else {
             showToast("请先唤醒扩展后再验证出口")
             return
@@ -1622,6 +1846,10 @@ struct ContentView: View {
 
     @MainActor
     private func performExitProbe(targetID: String) async {
+        guard config.isEnabled else {
+            showToast("请先开启总开关后再验证出口")
+            return
+        }
         guard !probingTargets.contains(targetID) else { return }
         guard let manager = mdmManagers.first,
               let session = manager.connection as? NETunnelProviderSession else {
@@ -1829,7 +2057,7 @@ struct ContentView: View {
     private func statusName(_ s: NEVPNStatus) -> String {
         switch s {
         case .invalid: return "无效"
-        case .disconnected: return "待机 (按需唤醒)"
+        case .disconnected: return systemOnDemandEnabled ? "待机 (按需唤醒)" : "已断开"
         case .connecting: return "连接中"
         case .connected: return "运行中 ✅"
         case .reasserting: return "重连中"

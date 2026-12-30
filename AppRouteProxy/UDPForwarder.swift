@@ -242,7 +242,9 @@ final class UDPFlowSession {
             return
         }
         let endpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(host), port: nwPort)
-        let conn = Network.NWConnection(to: endpoint, using: .udp)
+        let udpParams = NWParameters.udp
+        udpParams.preferNoProxies = true
+        let conn = Network.NWConnection(to: endpoint, using: udpParams)
         directConns[key] = conn
         lock.unlock()
 
@@ -250,7 +252,8 @@ final class UDPFlowSession {
             switch state {
             case .ready:
                 self?.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
-            case .waiting, .failed:
+            case .waiting, .failed, .cancelled:
+                conn.stateUpdateHandler = nil
                 self?.removeDirectConn(key: key)
             default:
                 break
@@ -286,6 +289,7 @@ final class UDPFlowSession {
         lock.lock()
         let removed = directConns.removeValue(forKey: key)
         lock.unlock()
+        removed?.stateUpdateHandler = nil
         removed?.cancel()
     }
 

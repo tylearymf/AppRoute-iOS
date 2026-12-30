@@ -98,17 +98,38 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
     }
 
+    private var isMasterEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return config.isEnabled
+    }
+
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
         _ = reloadConfigAndCore(forceRestart: true)
+        let enabled = isMasterEnabled
         let running = ApproutecoreIsRunning()
-        AppRouteStore.shared.appendLog(
-            FlowLogEntry(
-                bundleId: "SYSTEM",
-                destination: "127.0.0.1:\(localSocksPort)",
-                routedVia: running ? "SING-BOX" : "DIRECT-ONLY",
-                status: running ? "sing-box 核心已启动 (\(config.nodes.count) 节点)" : "核心未启动（仅直连可用）"
+        let nodeCount: Int = {
+            lock.lock(); defer { lock.unlock() }
+            return config.nodes.count
+        }()
+        if !enabled {
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(
+                    bundleId: "SYSTEM",
+                    destination: "-",
+                    routedVia: "STANDBY",
+                    status: "总开关已关闭（直连透传，核心未启动）"
+                )
             )
-        )
+        } else {
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(
+                    bundleId: "SYSTEM",
+                    destination: "127.0.0.1:\(localSocksPort)",
+                    routedVia: running ? "SING-BOX" : "DIRECT-ONLY",
+                    status: running ? "sing-box 核心已启动 (\(nodeCount) 节点)" : "核心未启动（仅直连可用）"
+                )
+            )
+        }
         completionHandler(nil)
     }
 
@@ -125,17 +146,47 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        let reloadOutcome = reloadConfigAndCore(forceRestart: false)
         let msg = String(data: messageData, encoding: .utf8) ?? ""
+        let reloadOutcome = reloadConfigAndCore(forceRestart: msg == "__master_on__")
+        let enabled = isMasterEnabled
         let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
+        let nodeCount: Int = {
+            lock.lock(); defer { lock.unlock() }
+            return config.nodes.count
+        }()
         if msg == "__ping__" {
+            let masterState = enabled ? "总开关开启" : "总开关已关闭"
             AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(coreState))")
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(masterState), \(coreState))")
             )
-            completionHandler?(Data("pong (\(coreState), \(config.nodes.count)节点)".utf8))
+            completionHandler?(Data("pong (\(masterState), \(coreState), \(nodeCount)节点)".utf8))
+            return
+        }
+        if msg == "__master_off__" {
+            let closed = closeAllFlows()
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STANDBY", status: "总开关已关闭，停止核心并断开 \(closed) 条连接")
+            )
+            AppRouteStore.shared.flushLogs()
+            completionHandler?(Data("总开关已关闭，已断开 \(closed) 条连接".utf8))
+            return
+        }
+        if msg == "__master_on__" {
+            let closed = closeAllFlows()
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "SING-BOX", status: "总开关已开启 (\(coreState))，重置 \(closed) 条连接")
+            )
+            AppRouteStore.shared.flushLogs()
+            completionHandler?(Data("总开关已开启 (\(coreState))，重置 \(closed) 条连接".utf8))
             return
         }
         if let probeNodeId = extractProbeNodeID(from: msg), let reply = completionHandler {
+            guard enabled else {
+                let fallback: [String: Any] = ["ok": false, "tag": probeNodeId, "error": "总开关已关闭，请先开启总开关"]
+                let data = (try? JSONSerialization.data(withJSONObject: fallback)) ?? Data("{\"ok\":false}".utf8)
+                reply(data)
+                return
+            }
             let nodeId = probeNodeId
             DispatchQueue.global(qos: .userInitiated).async {
                 var probeErr: NSError?
@@ -183,7 +234,7 @@ final class AppProxyProvider: NEAppProxyProvider {
             trackFlow(udpFlow, bundleId: bundleId)
             let shouldRejectQUIC: Bool = {
                 lock.lock(); defer { lock.unlock() }
-                return config.rejectQUIC443
+                return config.isEnabled && resolved.mode != .direct && config.rejectQUIC443
             }()
             let flowKey = ObjectIdentifier(udpFlow)
             let session = UDPFlowSession(
@@ -219,16 +270,26 @@ final class AppProxyProvider: NEAppProxyProvider {
         sigEncoder.outputFormatting = [.sortedKeys]
         let nodesSig = (try? sigEncoder.encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let sig = "\(nodesSig)|rules:\(compiledRules.count):\(compiledRules)"
-        let globalSig = "\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)"
+        let globalSig = "\(fresh.isEnabled)|\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)"
 
         lock.lock()
+        let wasEnabled = config.isEnabled
         config = fresh
-        let needRestart = forceRestart || sig != lastCoreSignature || !ApproutecoreIsRunning()
         let globalChanged = !lastGlobalRouteSignature.isEmpty && globalSig != lastGlobalRouteSignature
+        lastGlobalRouteSignature = globalSig
+        if !fresh.isEnabled {
+            lastCoreSignature = ""
+            lock.unlock()
+            if ApproutecoreIsRunning() {
+                var stopErr: NSError?
+                ApproutecoreStop(&stopErr)
+            }
+            return (false, wasEnabled || globalChanged)
+        }
+        let needRestart = forceRestart || sig != lastCoreSignature || !ApproutecoreIsRunning()
         if needRestart {
             lastCoreSignature = sig
         }
-        lastGlobalRouteSignature = globalSig
         lock.unlock()
 
         if needRestart, let baseJSON = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
@@ -285,9 +346,11 @@ final class AppProxyProvider: NEAppProxyProvider {
                 params.setPrivacyContext(privacy)
                 routeLabel = route.mode == .rule ? "\(node.name) [降级全局]" : node.name
             } else {
+                params.preferNoProxies = true
                 routeLabel = "DIRECT (核心未就绪)"
             }
         } else {
+            params.preferNoProxies = true
             routeLabel = "DIRECT"
         }
 
@@ -309,6 +372,7 @@ final class AppProxyProvider: NEAppProxyProvider {
 
         let failFlow: (Error?) -> Void = { err in
             if lifecycle.forceFinish() {
+                connection.stateUpdateHandler = nil
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
                 connection.cancel()
@@ -358,6 +422,7 @@ final class AppProxyProvider: NEAppProxyProvider {
 
         func abortBoth(_ err: Error?) {
             if lifecycle.forceFinish() {
+                connection.stateUpdateHandler = nil
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
                 connection.cancel()
@@ -443,6 +508,9 @@ final class AppProxyProvider: NEAppProxyProvider {
     // MARK: - Flow Tracking
     private func resolveRoute(for bundleId: String) -> ResolvedRoute {
         lock.lock(); defer { lock.unlock() }
+        guard config.isEnabled else {
+            return ResolvedRoute(mode: .direct, node: nil)
+        }
         let mode: RouteMode
         let targetId: String
         if let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) {
