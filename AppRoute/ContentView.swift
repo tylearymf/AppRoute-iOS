@@ -2,18 +2,64 @@ import SwiftUI
 import NetworkExtension
 import AppRouteCore
 
+private enum MainTab: String, CaseIterable, Identifiable {
+    case overview
+    case rules
+    case nodes
+    case logs
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: return "概览"
+        case .rules: return "分流"
+        case .nodes: return "节点"
+        case .logs: return "日志"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .overview: return "square.grid.2x2.fill"
+        case .rules: return "arrow.triangle.branch"
+        case .nodes: return "server.rack"
+        case .logs: return "waveform.path.ecg.rectangle"
+        }
+    }
+}
+
+private enum LogFilter: String, CaseIterable, Identifiable {
+    case all
+    case proxy
+    case direct
+
+    var id: String { rawValue }
+}
+
+private enum ActiveSheet: String, Identifiable {
+    case importSub
+    case addNode
+    case addRule
+    case scanLocal
+    case diagnostics
+
+    var id: String { rawValue }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Namespace private var dockNamespace
 
     @State private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
     @State private var logs: [FlowLogEntry] = []
     @State private var latencies: [String: Int] = [:]
     @State private var isTestingLatency = false
 
-    // Collapsible sections
-    @State private var isDiagnosticsExpanded = false
-    @State private var isNodesExpanded = false
-    @State private var isLogsExpanded = false
+    // Navigation & local UI state
+    @State private var selectedTab: MainTab = .overview
+    @State private var nodeSearch = ""
+    @State private var logFilter: LogFilter = .all
 
     // Self-check states
     @State private var appGroupOK = false
@@ -27,487 +73,1010 @@ struct ContentView: View {
     @State private var mdmManagers: [NEAppProxyProviderManager] = []
     @State private var toastMessage: String?
 
-    // Sheets
-    @State private var showImportSub = false
-    @State private var showAddNode = false
-    @State private var showAddRule = false
-    @State private var showScanLocal = false
+    // Single unified sheet coordinator (prevents multi-.sheet UIKit presentation crashes)
+    @State private var activeSheet: ActiveSheet?
 
     private var enabledRulesCount: Int {
         config.rules.filter(\.enabled).count
     }
 
-    var body: some View {
-        NavigationStack {
-            List {
-                heroStatusSection
-                appRulesSection
-                nodesCollapsibleSection
-                logsCollapsibleSection
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("AppRoute")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Button {
-                            showImportSub = true
-                        } label: {
-                            Label("导入订阅 / 分享链接", systemImage: "square.and.arrow.down")
-                        }
-                        Button {
-                            showScanLocal = true
-                        } label: {
-                            Label("扫描本机 VPN 端口 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                        Button {
-                            showAddNode = true
-                        } label: {
-                            Label("手动添加 SOCKS5 / HTTP", systemImage: "server.rack")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        refreshAll()
-                        showToast("已刷新状态与日志")
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
-            .onAppear {
-                refreshAll()
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    refreshAll()
-                }
-            }
-            .sheet(isPresented: $showImportSub) {
-                ImportSubscriptionSheet(initialURL: config.subscriptionURL ?? "") { newNodes, subURL, replaceAll in
-                    if replaceAll {
-                        config.nodes = newNodes
-                    } else {
-                        let existingIds = Set(config.nodes.map(\.id))
-                        let toAdd = newNodes.filter { !existingIds.contains($0.id) }
-                        config.nodes.append(contentsOf: toAdd)
-                    }
-                    if let subURL, !subURL.isEmpty {
-                        config.subscriptionURL = subURL
-                    }
-                    persistAndNotify(changedBundleId: nil)
-                    isNodesExpanded = true
-                    showToast("已导入 \(newNodes.count) 个节点")
-                }
-            }
-            .sheet(isPresented: $showAddNode) {
-                AddNodeSheet { newNode in
-                    config.nodes.append(newNode)
-                    persistAndNotify(changedBundleId: nil)
-                    isNodesExpanded = true
-                    showToast("已添加节点 \(newNode.name)")
-                }
-            }
-            .sheet(isPresented: $showAddRule) {
-                AddRuleSheet(nodes: config.nodes) { newRule in
-                    config.rules.removeAll { $0.bundleId.caseInsensitiveCompare(newRule.bundleId) == .orderedSame }
-                    config.rules.append(newRule)
-                    persistAndNotify(changedBundleId: newRule.bundleId)
-                    showToast("已添加 \(newRule.displayName)")
-                }
-            }
-            .sheet(isPresented: $showScanLocal) {
-                ScanLocalVPNSheet { node, setAsDefault in
-                    config.nodes.removeAll { $0.host == node.host && $0.port == node.port }
-                    config.nodes.append(node)
-                    if setAsDefault {
-                        config.defaultNodeId = node.id
-                    }
-                    persistAndNotify(changedBundleId: nil)
-                    showToast(setAsDefault ? "已添加并设为默认回退节点" : "已添加本机 VPN 节点")
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if let msg = toastMessage {
-                    Text(msg)
-                        .font(.footnote.weight(.medium))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .shadow(color: Color.black.opacity(0.12), radius: 8, y: 4)
-                        .padding(.bottom, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.easeInOut(duration: 0.2), value: toastMessage)
+    private var filteredNodes: [ProxyNode] {
+        let keyword = nodeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return config.nodes }
+        return config.nodes.filter {
+            $0.name.lowercased().contains(keyword) ||
+            $0.protocolType.lowercased().contains(keyword) ||
+            $0.host.lowercased().contains(keyword)
         }
     }
 
-    // MARK: - 1. Hero Status Card
-    private var heroStatusSection: some View {
-        Section {
+    private var filteredLogs: [FlowLogEntry] {
+        let filtered: [FlowLogEntry]
+        switch logFilter {
+        case .all:
+            filtered = logs
+        case .proxy:
+            filtered = logs.filter { isProxyRoute($0.routedVia) }
+        case .direct:
+            filtered = logs.filter { !isProxyRoute($0.routedVia) }
+        }
+        return Array(filtered.prefix(80))
+    }
+
+    private var proxyLogCount: Int {
+        logs.filter { isProxyRoute($0.routedVia) }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground()
+
+                VStack(spacing: 0) {
+                    topBar
+                    currentPage
+                }
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .onAppear { refreshAll() }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active { refreshAll() }
+            }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .importSub:
+                    ImportSubscriptionSheet(initialURL: config.subscriptionURL ?? "") { newNodes, subURL, replaceAll in
+                        if replaceAll {
+                            config.nodes = newNodes
+                            sanitizeNodeReferences()
+                        } else {
+                            let existingIds = Set(config.nodes.map(\.id))
+                            let toAdd = newNodes.filter { !existingIds.contains($0.id) }
+                            config.nodes.append(contentsOf: toAdd)
+                        }
+                        if let subURL, !subURL.isEmpty {
+                            config.subscriptionURL = subURL
+                        }
+                        persistAndNotify(changedBundleId: nil)
+                        selectedTab = .nodes
+                        showToast("已导入 \(newNodes.count) 个节点")
+                    }
+                case .addNode:
+                    AddNodeSheet { newNode in
+                        config.nodes.append(newNode)
+                        persistAndNotify(changedBundleId: nil)
+                        selectedTab = .nodes
+                        showToast("已添加节点 \(newNode.name)")
+                    }
+                case .addRule:
+                    AddRuleSheet(nodes: config.nodes) { newRule in
+                        config.rules.removeAll { $0.bundleId.caseInsensitiveCompare(newRule.bundleId) == .orderedSame }
+                        config.rules.append(newRule)
+                        persistAndNotify(changedBundleId: newRule.bundleId)
+                        selectedTab = .rules
+                        showToast("已添加 \(newRule.displayName)")
+                    }
+                case .scanLocal:
+                    ScanLocalVPNSheet { node, setAsDefault in
+                        config.nodes.removeAll { $0.host == node.host && $0.port == node.port }
+                        config.nodes.append(node)
+                        if setAsDefault {
+                            config.defaultNodeId = node.id
+                        }
+                        persistAndNotify(changedBundleId: nil)
+                        selectedTab = .nodes
+                        showToast(setAsDefault ? "已添加并设为默认回退节点" : "已添加本机 VPN 节点")
+                    }
+                case .diagnostics:
+                    diagnosticsSheet
+                }
+            }
+            .overlay(alignment: .bottom) {
+                bottomDock
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 6)
+            }
+            .overlay(alignment: .bottom) {
+                if let toastMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(GlassTheme.mint)
+                        Text(toastMessage)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .liquidGlass(in: Capsule(), tint: GlassTheme.mint)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 92)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.22), value: toastMessage)
+        }
+    }
+
+    // MARK: - Shell & Navigation
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("AppRoute")
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                    GlassPill(text: "sing-box", color: GlassTheme.violet)
+                }
+                Text("Per-App 智能分流中枢")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Menu {
+                Button { activeSheet = .importSub } label: {
+                    Label("导入订阅 / 分享链接", systemImage: "square.and.arrow.down")
+                }
+                Button { activeSheet = .scanLocal } label: {
+                    Label("扫描本机 VPN 端口", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                Button { activeSheet = .addNode } label: {
+                    Label("手动添加 SOCKS5 / HTTP", systemImage: "server.rack")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.body.weight(.bold))
+                    .frame(width: 38, height: 38)
+                    .liquidGlass(in: Circle(), interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加")
+
+            Button {
+                refreshAll()
+                showToast("已刷新状态与日志")
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 38, height: 38)
+                    .liquidGlass(in: Circle(), interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("刷新")
+
+            Button {
+                activeSheet = .diagnostics
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 38, height: 38)
+                        .liquidGlass(in: Circle(), interactive: true)
+                    if hasDiagnosticAlert {
+                        Circle()
+                            .fill(GlassTheme.coral)
+                            .frame(width: 9, height: 9)
+                            .overlay { Circle().stroke(Color.white.opacity(0.8), lineWidth: 1.5) }
+                            .offset(x: -2, y: 2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("诊断与高级设置")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var currentPage: some View {
+        switch selectedTab {
+        case .overview: overviewPage
+        case .rules: rulesPage
+        case .nodes: nodesPage
+        case .logs: logsPage
+        }
+    }
+
+    private var bottomDock: some View {
+        HStack(spacing: 4) {
+            ForEach(MainTab.allCases) { tab in
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.icon)
+                            .font(.body.weight(.semibold))
+                        Text(tab.title)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(selectedTab == tab ? GlassTheme.accent : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .contentShape(Capsule())
+                    .background {
+                        if selectedTab == tab {
+                            Capsule()
+                                .fill(GlassTheme.accent.opacity(0.16))
+                                .overlay { Capsule().stroke(GlassTheme.accent.opacity(0.25), lineWidth: 0.8) }
+                                .matchedGeometryEffect(id: "dockSelection", in: dockNamespace)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(6)
+        .liquidGlass(in: Capsule(), tint: GlassTheme.accent, interactive: true)
+    }
+
+    private func pageTitle<Trailing: View>(_ title: String, subtitle: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 2)
+        .padding(.bottom, 4)
+    }
+
+    private func scrollPage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 18) {
+                content()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 6)
+            .padding(.bottom, 116)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    // MARK: - Overview
+
+    private var overviewPage: some View {
+        scrollPage {
+            heroCard
+
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
+                GlassSectionHeader("快捷操作", subtitle: "高频配置一步直达")
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    quickActionTile("导入订阅", "批量解析节点", "square.and.arrow.down.fill", GlassTheme.accent) { activeSheet = .importSub }
+                    quickActionTile("扫描本机 VPN", "协同现有代理", "antenna.radiowaves.left.and.right", GlassTheme.cyan) { activeSheet = .scanLocal }
+                    quickActionTile("手动添加", "SOCKS5 / HTTP", "server.rack", GlassTheme.violet) { activeSheet = .addNode }
+                    quickActionTile("添加分流", "绑定 App 与节点", "arrow.triangle.branch", GlassTheme.mint) { activeSheet = .addRule }
+                }
+            }
+
+            GlassCard(tint: GlassTheme.accent) {
+                GlassSectionHeader(
+                    "默认回退策略",
+                    subtitle: "未开启独立规则的应用将按此策略转发",
+                    icon: "arrow.triangle.2.circlepath",
+                    iconColor: GlassTheme.accent
+                )
+                nodeMenu(selection: $config.defaultNodeId, showsProtocol: true)
+                    .onChange(of: config.defaultNodeId) { _, _ in persistAndNotify(changedBundleId: nil) }
+            }
+
+            GlassCard {
+                GlassSectionHeader(
+                    "应用分流",
+                    subtitle: "\(enabledRulesCount) 个启用 / 共 \(config.rules.count) 条规则",
+                    icon: "square.stack.3d.up.fill",
+                    iconColor: .orange
+                ) {
+                    Button("管理") { withAnimation { selectedTab = .rules } }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GlassTheme.accent)
+                }
+
+                if config.rules.isEmpty {
+                    GlassEmptyState(icon: "arrow.triangle.branch", title: "还没有分流规则", message: "添加目标 App 并绑定独立节点即可开始。", color: .orange)
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(Array(config.rules.prefix(3))) { rule in
+                            Button { withAnimation { selectedTab = .rules } } label: {
+                                compactRuleRow(rule)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            GlassCard(tint: GlassTheme.cyan) {
+                GlassSectionHeader(
+                    "最近流量",
+                    subtitle: logs.isEmpty ? "等待扩展产生拦截记录" : "实时更新 · 点击日志页查看更多",
+                    icon: "waveform.path",
+                    iconColor: GlassTheme.cyan
+                ) {
+                    Button("全部") { withAnimation { selectedTab = .logs } }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GlassTheme.accent)
+                }
+
+                if logs.isEmpty {
+                    GlassEmptyState(icon: "antenna.radiowaves.left.and.right", title: "暂无流量记录", message: "打开已配置分流的 App 后切回前台，这里会自动刷新。", color: GlassTheme.cyan)
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(logs.prefix(3)) { log in
+                            logRow(log, compact: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var heroCard: some View {
+        GlassCard(cornerRadius: 32, padding: 22, tint: statusColor) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    GlassPill(text: statusBadgeText, color: statusColor, icon: "circle.fill")
+                    Spacer()
+                    Text("NEAppProxyProvider")
+                        .font(.caption2.monospaced().weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(alignment: .center, spacing: 16) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        Circle()
                             .fill(statusColor.opacity(0.16))
-                            .frame(width: 44, height: 44)
+                            .frame(width: 72, height: 72)
+                        Circle()
+                            .stroke(statusColor.opacity(0.35), lineWidth: 1.2)
+                            .frame(width: 72, height: 72)
                         Image(systemName: statusIcon)
-                            .font(.title3.weight(.semibold))
+                            .font(.system(size: 30, weight: .semibold))
                             .foregroundStyle(statusColor)
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("应用分流引擎")
-                                .font(.headline)
-                            Text("sing-box")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
-                        }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("应用分流引擎")
+                            .font(.title3.weight(.bold))
                         Text(managerStatusText)
                             .font(.caption)
-                            .foregroundStyle(Color.secondary)
-                            .lineLimit(2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
                 }
 
-                // Quick Stats Row
                 HStack(spacing: 10) {
-                    statPill(title: "分流应用", value: "\(enabledRulesCount)/\(config.rules.count)", color: Color.blue)
-                    statPill(title: "可用节点", value: "\(config.nodes.count)", color: Color.indigo)
-                    statPill(title: "拦截日志", value: "\(logs.count)", color: Color.teal)
+                    metricTile("分流应用", "\(enabledRulesCount)/\(config.rules.count)", "app.fill", GlassTheme.accent)
+                    metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.violet)
+                    metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.cyan)
                 }
 
                 if !mdmManagers.isEmpty {
                     HStack(spacing: 10) {
-                        Button {
-                            notifyProvider(changedBundleId: "__ping__")
-                        } label: {
-                            Label("检测内核", systemImage: "waveform.path.ecg")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button {
-                            testStartTunnel()
-                        } label: {
+                        Button { testStartTunnel() } label: {
                             Label("唤醒扩展", systemImage: "bolt.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: true, tint: statusColor)
+
+                        Button { notifyProvider(changedBundleId: "__ping__") } label: {
+                            Label("检测内核", systemImage: "waveform.path.ecg")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: false, tint: GlassTheme.accent)
+                    }
+                } else {
+                    Button { activeSheet = .diagnostics } label: {
+                        Label("查看环境自检与接入指引", systemImage: "checkmark.shield.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .glassButton(prominent: true, tint: GlassTheme.accent)
+                }
+            }
+        }
+    }
+
+    private func quickActionTile(_ title: String, _ subtitle: String, _ icon: String, _ color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 12) {
+                GlassIconBadge(icon: icon, color: color, size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(15)
+            .liquidGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), tint: color, interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Rules
+
+    private var rulesPage: some View {
+        scrollPage {
+            pageTitle("应用分流", subtitle: "每个 App 独立选择出站路径") {
+                Button { activeSheet = .addRule } label: {
+                    Label("添加", systemImage: "plus")
+                        .labelStyle(.titleAndIcon)
+                }
+                .glassButton(prominent: true, tint: GlassTheme.accent)
+            }
+
+            GlassCard(tint: GlassTheme.accent) {
+                GlassSectionHeader(
+                    "全局默认回退",
+                    subtitle: "开关关闭或未配置规则时生效",
+                    icon: "arrow.triangle.2.circlepath",
+                    iconColor: GlassTheme.accent
+                )
+                nodeMenu(selection: $config.defaultNodeId, showsProtocol: true)
+                    .onChange(of: config.defaultNodeId) { _, _ in persistAndNotify(changedBundleId: nil) }
+                Text("切换节点后会自动断开该应用的存量连接，新策略秒级生效。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Text("分流规则")
+                    .font(.headline)
+                Spacer()
+                GlassPill(text: "\(enabledRulesCount) 个开启", color: GlassTheme.mint)
+            }
+            .padding(.horizontal, 2)
+
+            if config.rules.isEmpty {
+                GlassCard {
+                    GlassEmptyState(icon: "arrow.triangle.branch", title: "暂无应用规则", message: "从常用 App 预设快速添加，或手动填写 Bundle ID。", color: .orange)
+                    Button { activeSheet = .addRule } label: {
+                        Label("添加第一条规则", systemImage: "plus.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .glassButton(prominent: true)
+                }
+            } else {
+                ForEach(config.rules) { rule in
+                    ruleCard(rule)
+                }
+            }
+        }
+    }
+
+    private func ruleCard(_ item: AppSplitRule) -> some View {
+        let enabledBinding = Binding<Bool>(
+            get: {
+                config.rules.first(where: { $0.id == item.id })?.enabled ?? item.enabled
+            },
+            set: { newValue in
+                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
+                config.rules[idx].enabled = newValue
+                persistAndNotify(changedBundleId: item.bundleId)
+            }
+        )
+        let targetNodeBinding = Binding<String>(
+            get: {
+                config.rules.first(where: { $0.id == item.id })?.targetNodeId ?? item.targetNodeId
+            },
+            set: { newValue in
+                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
+                config.rules[idx].targetNodeId = newValue
+                persistAndNotify(changedBundleId: item.bundleId)
+            }
+        )
+
+        return GlassCard(tint: item.enabled ? GlassTheme.accent : nil) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    appBadgeIcon(for: item.bundleId)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.displayName)
+                            .font(.body.weight(.semibold))
+                        Text(item.bundleId)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: enabledBinding)
+                        .labelsHidden()
+                        .tint(GlassTheme.accent)
+                }
+
+                Divider().overlay(Color.white.opacity(0.16))
+
+                HStack(spacing: 10) {
+                    Text("出站节点")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    nodeMenu(selection: targetNodeBinding, showsProtocol: false, compact: true)
+                        .disabled(!item.enabled)
+                        .opacity(item.enabled ? 1 : 0.45)
+                    Button(role: .destructive) { deleteRule(item) } label: {
+                        Image(systemName: "trash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(GlassTheme.coral)
+                            .frame(width: 32, height: 32)
+                            .background(GlassTheme.coral.opacity(0.11), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除 \(item.displayName) 规则")
+                }
+            }
+        }
+    }
+
+    private func compactRuleRow(_ rule: AppSplitRule) -> some View {
+        HStack(spacing: 11) {
+            appBadgeIcon(for: rule.bundleId, size: 38)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.displayName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text(nodeDisplayName(for: rule.targetNodeId))
+                    .font(.caption2)
+                    .foregroundStyle(rule.enabled ? GlassTheme.accent : Color.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Circle()
+                .fill(rule.enabled ? GlassTheme.mint : Color.secondary.opacity(0.4))
+                .frame(width: 7, height: 7)
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - Nodes
+
+    private var nodesPage: some View {
+        scrollPage {
+            pageTitle("代理节点", subtitle: "统一节点池 · TCP 握手延迟测试") {
+                GlassPill(text: "\(config.nodes.count) 个节点", color: GlassTheme.violet, icon: "server.rack")
+            }
+
+            GlassCard(tint: GlassTheme.violet) {
+                VStack(spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("搜索名称、协议或服务器", text: $nodeSearch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !nodeSearch.isEmpty {
+                            Button { nodeSearch = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .glassField()
+
+                    HStack(spacing: 10) {
+                        Button { activeSheet = .importSub } label: {
+                            Label("导入订阅", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: true, tint: GlassTheme.violet)
+
+                        Button { runLatencyTests() } label: {
+                            HStack(spacing: 6) {
+                                if isTestingLatency { ProgressView().controlSize(.small) }
+                                Label(isTestingLatency ? "测速中" : "全部测速", systemImage: "speedometer")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: false, tint: GlassTheme.accent)
+                        .disabled(config.nodes.isEmpty || isTestingLatency)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button { activeSheet = .scanLocal } label: {
+                            Label("扫描本机端口", systemImage: "antenna.radiowaves.left.and.right")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .glassButton(prominent: false, tint: GlassTheme.cyan)
+
+                        Button { activeSheet = .addNode } label: {
+                            Label("手动添加节点", systemImage: "plus")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: false, tint: GlassTheme.accent)
                     }
                 }
             }
-            .padding(.vertical, 4)
 
-            DisclosureGroup(isExpanded: $isDiagnosticsExpanded) {
-                diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
-                diagnosticRow(label: "App Group 共享", value: appGroupOK ? "正常 ✅" : "失败 ❌", isAlert: !appGroupOK)
-                diagnosticRow(label: "当前 App Group", value: AppRouteConstants.appGroupId, isMono: true)
-                diagnosticRow(label: "主 Bundle ID", value: Bundle.main.bundleIdentifier ?? "-", isMono: true)
-                diagnosticRow(label: "扩展 Bundle ID", value: appexBundleId, isMono: true)
-                diagnosticRow(label: "MDM Provider ID", value: mdmProviderId, isMono: true)
-                diagnosticRow(label: "最近断开/报错", value: lastDisconnectErrorText, isAlert: lastDisconnectErrorText != "无")
-                Toggle("拦截 UDP 443 (QUIC 回退 TCP)", isOn: $config.rejectQUIC443)
-                    .font(.subheadline)
-                    .onChange(of: config.rejectQUIC443) { _, _ in
-                        persistAndNotify(changedBundleId: nil)
-                    }
-                Button {
-                    showScanLocal = true
-                } label: {
-                    Label("扫描本机全端口 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.subheadline)
+            if config.nodes.isEmpty {
+                GlassCard {
+                    GlassEmptyState(icon: "server.rack", title: "节点池为空", message: "导入订阅链接或粘贴批量节点，也可以添加局域网 SOCKS5 / HTTP 代理。", color: GlassTheme.violet)
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.shield")
-                        .foregroundStyle(lastDisconnectErrorText == "无" && appexPresent && appGroupOK ? Color.green : Color.orange)
-                    Text("签名诊断与高级设置")
-                        .font(.subheadline)
-                    Spacer()
-                    if lastDisconnectErrorText != "无" {
-                        Text("有报错")
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.red)
-                    }
+            } else if filteredNodes.isEmpty {
+                GlassCard {
+                    GlassEmptyState(icon: "magnifyingglass", title: "没有匹配的节点", message: "换个关键词试试，或清空搜索条件。")
+                }
+            } else {
+                ForEach(filteredNodes) { node in
+                    nodeCard(node)
                 }
             }
         }
     }
 
-    // MARK: - 2. Per-App Split Rules
-    private var appRulesSection: some View {
-        Section {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.orange.opacity(0.15))
-                        .frame(width: 30, height: 30)
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.orange)
-                }
-                Picker("关闭开关 / 默认回退", selection: $config.defaultNodeId) {
-                    Text("直连 (DIRECT)").tag(AppRouteConstants.directNodeId)
-                    ForEach(config.nodes) { node in
-                        Text("\(node.name) [\(node.protocolType)]").tag(node.id)
-                    }
-                }
-                .pickerStyle(.menu)
-                .onChange(of: config.defaultNodeId) { _, _ in
-                    persistAndNotify(changedBundleId: nil)
-                }
-            }
+    private func nodeCard(_ node: ProxyNode) -> some View {
+        let color = protocolColor(node.protocolType)
+        let isDefault = config.defaultNodeId == node.id
+        return GlassCard(cornerRadius: 24, padding: 16, tint: isDefault ? GlassTheme.mint : nil) {
+            HStack(spacing: 12) {
+                GlassIconBadge(icon: protocolIcon(node.protocolType), color: color, size: 44)
 
-            ForEach($config.rules) { $rule in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        appBadgeIcon(for: rule.bundleId)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(rule.displayName)
-                                .font(.subheadline.weight(.semibold))
-                            Text(rule.bundleId)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(Color.secondary)
-                        }
-                        Spacer()
-                        Toggle("", isOn: $rule.enabled)
-                            .labelsHidden()
-                            .onChange(of: rule.enabled) { _, _ in
-                                persistAndNotify(changedBundleId: rule.bundleId)
-                            }
-                    }
-
-                    HStack {
-                        Text("出站节点")
-                            .font(.caption)
-                            .foregroundStyle(Color.secondary)
-                        Spacer()
-                        Picker("", selection: $rule.targetNodeId) {
-                            Text("直连 (DIRECT)").tag(AppRouteConstants.directNodeId)
-                            ForEach(config.nodes) { node in
-                                Text("\(node.name) [\(node.protocolType)]").tag(node.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .disabled(!rule.enabled)
-                        .opacity(rule.enabled ? 1.0 : 0.45)
-                        .onChange(of: rule.targetNodeId) { _, _ in
-                            persistAndNotify(changedBundleId: rule.bundleId)
-                        }
-                    }
-                }
-                .padding(.vertical, 3)
-            }
-            .onDelete { idx in
-                let removed = idx.map { config.rules[$0].bundleId }
-                config.rules.remove(atOffsets: idx)
-                persistAndNotify(changedBundleId: removed.first)
-            }
-
-            Button {
-                showAddRule = true
-            } label: {
-                Label("添加应用分流规则", systemImage: "plus.circle.fill")
-                    .font(.subheadline.weight(.medium))
-            }
-        } header: {
-            Text("按应用指定节点")
-        } footer: {
-            Text("开启独立开关时按选定节点转发，关闭开关或未配置规则的应用按上方「默认回退」转发（默认直连 DIRECT，也可设为本机 VPN 端口）；切换节点后会自动断开旧连接秒级生效。")
-        }
-    }
-
-    // MARK: - 3. Collapsible Proxy Nodes
-    private var nodesCollapsibleSection: some View {
-        Section {
-            DisclosureGroup(isExpanded: $isNodesExpanded) {
-                HStack(spacing: 8) {
-                    Button {
-                        showImportSub = true
-                    } label: {
-                        Label("导入订阅", systemImage: "square.and.arrow.down")
-                            .font(.caption.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    Button {
-                        runLatencyTests()
-                    } label: {
-                        Label(isTestingLatency ? "测速中" : "全部测速", systemImage: "speedometer")
-                            .font(.caption.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(config.nodes.isEmpty || isTestingLatency)
-                }
-                .padding(.vertical, 2)
-
-                if config.nodes.isEmpty {
-                    Text("尚未导入节点，点击上方「导入订阅」或右上角「+」添加。")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                } else {
-                    ForEach(config.nodes) { node in
-                        HStack(spacing: 10) {
-                            Text(node.protocolType)
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(protocolColor(node.protocolType).opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .foregroundStyle(protocolColor(node.protocolType))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(node.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                Text("\(node.host):\(node.port)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(Color.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            if let ms = latencies[node.id] {
-                                Text(ms > 0 ? "\(ms) ms" : "超时")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(ms > 0 ? (ms < 180 ? Color.green : Color.orange) : Color.red)
-                            }
-                        }
-                    }
-                    .onDelete { idx in
-                        config.nodes.remove(atOffsets: idx)
-                        persistAndNotify(changedBundleId: nil)
-                    }
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.indigo.opacity(0.15))
-                            .frame(width: 30, height: 30)
-                        Image(systemName: "server.rack")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.indigo)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("代理节点列表")
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        Text(node.name)
                             .font(.subheadline.weight(.semibold))
-                        Text(nodesSummaryText)
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                        if isDefault {
+                            GlassPill(text: "默认", color: GlassTheme.mint)
+                        }
                     }
-                    Spacer()
-                    Text("\(config.nodes.count)")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.secondary)
+                    Text("\(node.host):\(node.port)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    GlassPill(text: node.protocolType, color: color)
+                }
+
+                Spacer(minLength: 6)
+
+                VStack(alignment: .trailing, spacing: 8) {
+                    if let ms = latencies[node.id] {
+                        Text(ms > 0 ? "\(ms) ms" : "超时")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(latencyColor(ms))
+                    }
+                    HStack(spacing: 10) {
+                        Button { setDefaultNode(node) } label: {
+                            Image(systemName: isDefault ? "star.fill" : "star")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isDefault ? Color.yellow : Color.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(Color.white.opacity(0.07), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("设为默认回退")
+
+                        Button(role: .destructive) { deleteNode(node) } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(GlassTheme.coral)
+                                .frame(width: 28, height: 28)
+                                .background(GlassTheme.coral.opacity(0.10), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("删除节点")
+                    }
                 }
             }
         }
     }
 
-    // MARK: - 4. Collapsible Flow Logs
-    private var logsCollapsibleSection: some View {
-        Section {
-            DisclosureGroup(isExpanded: $isLogsExpanded) {
-                if logs.isEmpty {
-                    Text("暂无扩展拦截记录（打开被分流 App 后切回会自动刷新）")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                } else {
-                    ForEach(logs.prefix(50)) { log in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(log.bundleId)
-                                    .font(.caption.weight(.semibold).monospaced())
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(log.routedVia)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(logBadgeColor(log.routedVia).opacity(0.16), in: Capsule())
-                                    .foregroundStyle(logBadgeColor(log.routedVia))
-                            }
-                            HStack {
-                                Text("\(log.destination) · \(log.status)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(Color.secondary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(Self.timeFormatter.string(from: log.timestamp))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(Color.secondary)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
+    // MARK: - Logs
 
+    private var logsPage: some View {
+        scrollPage {
+            pageTitle("实时日志", subtitle: "追踪 Bundle ID、目标地址与实际出站") {
+                if !logs.isEmpty {
                     Button(role: .destructive) {
                         AppRouteStore.shared.clearLogs()
                         logs = []
                         showToast("已清空拦截日志")
                     } label: {
-                        Label("清空全部日志", systemImage: "trash")
-                            .font(.caption.weight(.medium))
-                    }
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.teal.opacity(0.15))
-                            .frame(width: 30, height: 30)
-                        Image(systemName: "list.bullet.rectangle")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.teal)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("扩展拦截日志")
+                        Image(systemName: "trash")
                             .font(.subheadline.weight(.semibold))
-                        Text(logsSummaryText)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(Color.secondary)
-                            .lineLimit(1)
+                            .frame(width: 38, height: 38)
+                            .liquidGlass(in: Circle(), tint: GlassTheme.coral, interactive: true)
                     }
-                    Spacer()
-                    Text("\(logs.count)")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.secondary)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空日志")
+                }
+            }
+
+            HStack(spacing: 10) {
+                metricTile("全部记录", "\(logs.count)", "list.bullet", GlassTheme.accent)
+                metricTile("代理转发", "\(proxyLogCount)", "arrow.up.forward.app", GlassTheme.violet)
+                metricTile("直连 / 系统", "\(max(0, logs.count - proxyLogCount))", "network", GlassTheme.mint)
+            }
+
+            GlassSegmentedControl(
+                options: [
+                    .init(value: LogFilter.all, title: "全部", icon: "line.3.horizontal"),
+                    .init(value: LogFilter.proxy, title: "代理", icon: "network"),
+                    .init(value: LogFilter.direct, title: "直连/系统", icon: "arrow.right")
+                ],
+                selection: $logFilter,
+                tint: GlassTheme.cyan
+            )
+
+            Button {
+                logs = AppRouteStore.shared.loadLogs()
+                runSelfCheck()
+                showToast("已同步最新拦截日志")
+            } label: {
+                Label("同步扩展最新日志", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .glassButton(prominent: false, tint: GlassTheme.cyan)
+
+            if filteredLogs.isEmpty {
+                GlassCard {
+                    GlassEmptyState(
+                        icon: "waveform.path.ecg.rectangle",
+                        title: logs.isEmpty ? "暂无拦截记录" : "当前筛选下暂无记录",
+                        message: logs.isEmpty ? "确认 MDM 与 Per-App VPN 配置后，打开被分流的 App 再切回前台。" : "切换到「全部」查看其他路由记录。",
+                        color: GlassTheme.cyan
+                    )
+                }
+            } else {
+                ForEach(filteredLogs) { log in
+                    GlassCard(cornerRadius: 22, padding: 15) {
+                        logRow(log)
+                    }
                 }
             }
         }
     }
 
-    // MARK: - UI Helpers
+    private func logRow(_ log: FlowLogEntry, compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 5 : 9) {
+            HStack(spacing: 8) {
+                Text(log.bundleId)
+                    .font(.caption.weight(.semibold).monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                GlassPill(text: log.routedVia, color: logBadgeColor(log.routedVia))
+            }
+            HStack(spacing: 8) {
+                Text(log.destination)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if !compact {
+                    Text(log.status)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Text(Self.timeFormatter.string(from: log.timestamp))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(compact ? 10 : 0)
+        .background(compact ? Color.white.opacity(0.05) : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - Diagnostics Sheet
+
+    private var diagnosticsSheet: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground()
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        GlassSheetHeader(
+                            icon: hasDiagnosticAlert ? "exclamationmark.shield.fill" : "checkmark.shield.fill",
+                            title: "环境与签名自检",
+                            message: "检查扩展保留、App Group 共享、MDM 描述文件与最近断开原因。",
+                            tint: hasDiagnosticAlert ? .orange : GlassTheme.mint
+                        )
+
+                        GlassCard {
+                            VStack(spacing: 14) {
+                                diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
+                                diagnosticRow(label: "App Group 共享", value: appGroupOK ? "正常 ✅" : "失败 ❌", isAlert: !appGroupOK)
+                                diagnosticRow(label: "当前 App Group", value: AppRouteConstants.appGroupId, isMono: true)
+                                diagnosticRow(label: "主 Bundle ID", value: Bundle.main.bundleIdentifier ?? "-", isMono: true)
+                                diagnosticRow(label: "扩展 Bundle ID", value: appexBundleId, isMono: true)
+                                diagnosticRow(label: "MDM Provider ID", value: mdmProviderId, isMono: true)
+                                diagnosticRow(label: "签名 App ID", value: appexProvisionAppId, isMono: true)
+                                diagnosticRow(label: "最近断开 / 报错", value: lastDisconnectErrorText, isAlert: lastDisconnectErrorText != "无")
+                            }
+                        }
+
+                        GlassCard(tint: GlassTheme.accent) {
+                            VStack(spacing: 14) {
+                                Toggle(isOn: $config.rejectQUIC443) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("拦截 UDP 443")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("使 QUIC 回退 TCP，避免部分 App 绕过代理")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .tint(GlassTheme.accent)
+                                .onChange(of: config.rejectQUIC443) { _, _ in persistAndNotify(changedBundleId: nil) }
+
+                                Divider().overlay(Color.white.opacity(0.15))
+
+                                Button {
+                                    activeSheet = nil
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { activeSheet = .scanLocal }
+                                } label: {
+                                    Label("扫描本机全端口 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .glassButton(prominent: false, tint: GlassTheme.cyan)
+
+                                Button {
+                                    refreshAll()
+                                    showToast("诊断状态已重新检测")
+                                } label: {
+                                    Label("重新运行自检", systemImage: "arrow.clockwise")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .glassButton(prominent: true, tint: GlassTheme.accent)
+                            }
+                        }
+                    }
+                    .padding(20)
+                    .padding(.bottom, 28)
+                }
+            }
+            .navigationTitle("诊断与高级设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    GlassCloseButton { activeSheet = nil }
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+    }
+
+    private func diagnosticRow(label: String, value: String, isMono: Bool = false, isAlert: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .font(isMono ? .caption2.monospaced() : .caption.weight(.medium))
+                .foregroundStyle(isAlert ? GlassTheme.coral : Color.primary)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - Menus & Formatting
+
+    private func nodeMenu(selection: Binding<String>, showsProtocol: Bool, compact: Bool = false) -> some View {
+        Menu {
+            Button { selection.wrappedValue = AppRouteConstants.directNodeId } label: {
+                HStack {
+                    Label("直连 (DIRECT)", systemImage: "network")
+                    if selection.wrappedValue == AppRouteConstants.directNodeId {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            ForEach(config.nodes) { node in
+                Button { selection.wrappedValue = node.id } label: {
+                    HStack {
+                        Text(showsProtocol ? "\(node.name) [\(node.protocolType)]" : node.name)
+                        if selection.wrappedValue == node.id {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(selection.wrappedValue == AppRouteConstants.directNodeId ? Color.secondary : GlassTheme.accent)
+                    .frame(width: 7, height: 7)
+                Text(compact ? shortNodeDisplayName(for: selection.wrappedValue) : nodeDisplayName(for: selection.wrappedValue))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, compact ? 11 : 14)
+            .padding(.vertical, compact ? 8 : 11)
+            .liquidGlass(in: Capsule(), tint: GlassTheme.accent, interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func metricTile(_ title: String, _ value: String, _ icon: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.title3.bold().monospacedDigit())
+                .foregroundStyle(color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(color.opacity(0.16), lineWidth: 0.7)
+        }
+    }
+
+    private func nodeDisplayName(for id: String) -> String {
+        if id == AppRouteConstants.directNodeId { return "直连 (DIRECT)" }
+        guard let node = config.nodes.first(where: { $0.id == id }) else { return id }
+        return "\(node.name) [\(node.protocolType)]"
+    }
+
+    private func shortNodeDisplayName(for id: String) -> String {
+        if id == AppRouteConstants.directNodeId { return "DIRECT" }
+        return config.nodes.first(where: { $0.id == id })?.name ?? id
+    }
+
+    private func isProxyRoute(_ route: String) -> Bool {
+        let upper = route.uppercased()
+        return upper != "DIRECT" && upper != "PING" && upper != "RELOAD" && upper != "SING-BOX"
+    }
+
+    private func latencyColor(_ ms: Int) -> Color {
+        if ms <= 0 { return GlassTheme.coral }
+        if ms < 180 { return GlassTheme.mint }
+        if ms < 400 { return .orange }
+        return GlassTheme.coral
+    }
+
+    private var hasDiagnosticAlert: Bool {
+        !appexPresent || !appGroupOK || lastDisconnectErrorText != "无"
+    }
+
+    private var statusBadgeText: String {
+        switch vpnStatus {
+        case .connected: return "运行中"
+        case .connecting, .reasserting: return "连接中"
+        case .disconnected: return mdmManagers.isEmpty ? "待配置 MDM" : "按需待机"
+        default: return "未就绪"
+        }
+    }
+
     private var statusColor: Color {
         switch vpnStatus {
-        case .connected: return .green
+        case .connected: return GlassTheme.mint
         case .connecting, .reasserting: return .orange
-        case .disconnected: return mdmManagers.isEmpty ? .orange : .blue
+        case .disconnected: return mdmManagers.isEmpty ? .orange : GlassTheme.accent
         default: return .gray
         }
     }
@@ -521,46 +1090,7 @@ struct ContentView: View {
         }
     }
 
-    private var nodesSummaryText: String {
-        if config.nodes.isEmpty { return "点击展开导入订阅或添加节点" }
-        let tested = latencies.values.filter { $0 > 0 }
-        if let best = tested.min() {
-            return "点击展开管理 · 最低延迟 \(best) ms"
-        }
-        return "点击展开管理、测速或左滑删除"
-    }
-
-    private var logsSummaryText: String {
-        guard let latest = logs.first else { return "暂无记录 · 切回前台自动刷新" }
-        return "\(latest.bundleId) → \(latest.routedVia)"
-    }
-
-    private func statPill(title: String, value: String, color: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(.subheadline.bold().monospacedDigit())
-                .foregroundStyle(color)
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(Color.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-        .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private func diagnosticRow(label: String, value: String, isMono: Bool = false, isAlert: Bool = false) -> some View {
-        HStack {
-            Text(label).font(.caption)
-            Spacer()
-            Text(value)
-                .font(isMono ? .caption2.monospaced() : .caption)
-                .foregroundStyle(isAlert ? Color.red : Color.secondary)
-                .multilineTextAlignment(.trailing)
-        }
-    }
-
-    private func appBadgeIcon(for bundleId: String) -> some View {
+    private func appBadgeIcon(for bundleId: String, size: CGFloat = 44) -> some View {
         let lower = bundleId.lowercased()
         let (icon, color): (String, Color) = {
             if lower.contains("safari") { return ("safari.fill", .blue) }
@@ -576,15 +1106,18 @@ struct ContentView: View {
             if lower.contains("barcelona") || lower.contains("threads") { return ("at", .primary) }
             if lower.contains("reddit") { return ("flame.fill", .orange) }
             if lower.contains("tweetie") { return ("bubble.left.fill", .indigo) }
-            return ("app.fill", .accentColor)
+            return ("app.fill", GlassTheme.accent)
         }()
-        return ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(color.opacity(0.15))
-                .frame(width: 32, height: 32)
-            Image(systemName: icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(color)
+        return GlassIconBadge(icon: icon, color: color, size: size)
+    }
+
+    private func protocolIcon(_ proto: String) -> String {
+        switch proto.uppercased() {
+        case "SOCKS5": return "network"
+        case "HTTP": return "globe"
+        case "VLESS", "VMESS": return "bolt.horizontal.circle.fill"
+        case "TROJAN": return "lock.shield.fill"
+        default: return "server.rack"
         }
     }
 
@@ -595,16 +1128,17 @@ struct ContentView: View {
         case "VMESS": return .blue
         case "HY2": return .pink
         case "SS": return .teal
+        case "SOCKS5": return GlassTheme.cyan
         default: return .indigo
         }
     }
 
     private func logBadgeColor(_ route: String) -> Color {
         let upper = route.uppercased()
-        if upper.contains("ERROR") { return .red }
+        if upper.contains("ERROR") { return GlassTheme.coral }
         if upper == "DIRECT" { return .secondary }
-        if upper == "PING" || upper == "RELOAD" || upper == "SING-BOX" { return .green }
-        return .blue
+        if upper == "PING" || upper == "RELOAD" || upper == "SING-BOX" { return GlassTheme.mint }
+        return GlassTheme.accent
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -614,10 +1148,43 @@ struct ContentView: View {
     }()
 
     // MARK: - Actions
+
     private func refreshAll() {
         config = AppRouteStore.shared.loadConfig()
         logs = AppRouteStore.shared.loadLogs()
         runSelfCheck()
+    }
+
+    private func deleteRule(_ rule: AppSplitRule) {
+        config.rules.removeAll { $0.id == rule.id }
+        persistAndNotify(changedBundleId: rule.bundleId)
+        showToast("已移除 \(rule.displayName)")
+    }
+
+    private func deleteNode(_ node: ProxyNode) {
+        config.nodes.removeAll { $0.id == node.id }
+        sanitizeNodeReferences()
+        persistAndNotify(changedBundleId: nil)
+        showToast("已删除节点 \(node.name)")
+    }
+
+    private func sanitizeNodeReferences() {
+        let validIds = Set(config.nodes.map(\.id))
+        if config.defaultNodeId != AppRouteConstants.directNodeId && !validIds.contains(config.defaultNodeId) {
+            config.defaultNodeId = AppRouteConstants.directNodeId
+        }
+        for i in config.rules.indices {
+            let tid = config.rules[i].targetNodeId
+            if tid != AppRouteConstants.directNodeId && !validIds.contains(tid) {
+                config.rules[i].targetNodeId = AppRouteConstants.directNodeId
+            }
+        }
+    }
+
+    private func setDefaultNode(_ node: ProxyNode) {
+        config.defaultNodeId = node.id
+        persistAndNotify(changedBundleId: nil)
+        showToast("默认回退已设为 \(node.name)")
     }
 
     private func runLatencyTests() {
