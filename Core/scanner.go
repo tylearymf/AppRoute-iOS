@@ -29,6 +29,7 @@ type ScannedPortResult struct {
 var (
 	scanMu     sync.Mutex
 	scanCancel context.CancelFunc
+	scanGen    uint64
 )
 
 // CancelLocalScan cancels an in-flight ScanLocalVPNPorts call if any.
@@ -49,14 +50,20 @@ func ScanLocalVPNPorts(excludePort int, probeTimeoutMs int) (string, error) {
 		probeTimeoutMs = 3500
 	}
 
-	CancelLocalScan()
 	ctx, cancel := context.WithCancel(context.Background())
 	scanMu.Lock()
+	if scanCancel != nil {
+		scanCancel()
+	}
+	scanGen++
+	myGen := scanGen
 	scanCancel = cancel
 	scanMu.Unlock()
 	defer func() {
 		scanMu.Lock()
-		scanCancel = nil
+		if scanGen == myGen {
+			scanCancel = nil
+		}
 		scanMu.Unlock()
 		cancel()
 	}()
@@ -88,17 +95,15 @@ func ScanLocalVPNPorts(excludePort int, probeTimeoutMs int) (string, error) {
 		}()
 	}
 
+scanLoop:
 	for p := 1; p <= 65535; p++ {
 		if p == excludePort {
 			continue
 		}
 		select {
 		case <-ctx.Done():
-			break
+			break scanLoop
 		case portCh <- p:
-		}
-		if ctx.Err() != nil {
-			break
 		}
 	}
 	close(portCh)

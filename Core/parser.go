@@ -221,14 +221,22 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 
 	switch ptype {
 	case "ss":
+		method := strVal(p, "cipher")
+		if method == "" {
+			return ParsedNode{}, false
+		}
 		ob["type"] = "shadowsocks"
-		ob["method"] = strVal(p, "cipher")
+		ob["method"] = method
 		ob["password"] = strVal(p, "password")
 		protoLabel = "SS"
 
 	case "trojan":
+		pass := strVal(p, "password")
+		if pass == "" {
+			return ParsedNode{}, false
+		}
 		ob["type"] = "trojan"
-		ob["password"] = strVal(p, "password")
+		ob["password"] = pass
 		ob["tls"] = buildClashTLS(p, true)
 		if tr := buildClashTransport(p); tr != nil {
 			ob["transport"] = tr
@@ -236,8 +244,12 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 		protoLabel = "TROJAN"
 
 	case "vless":
+		uuid := strVal(p, "uuid")
+		if uuid == "" {
+			return ParsedNode{}, false
+		}
 		ob["type"] = "vless"
-		ob["uuid"] = strVal(p, "uuid")
+		ob["uuid"] = uuid
 		if flow := strVal(p, "flow"); flow != "" {
 			ob["flow"] = flow
 		}
@@ -250,8 +262,12 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 		protoLabel = "VLESS"
 
 	case "vmess":
+		uuid := strVal(p, "uuid")
+		if uuid == "" {
+			return ParsedNode{}, false
+		}
 		ob["type"] = "vmess"
-		ob["uuid"] = strVal(p, "uuid")
+		ob["uuid"] = uuid
 		ob["alter_id"] = intVal(p, "alterId", "alter_id")
 		sec := strVal(p, "cipher")
 		if sec == "" {
@@ -267,10 +283,14 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 		protoLabel = "VMESS"
 
 	case "hysteria2", "hy2":
+		pass := strVal(p, "password", "auth")
+		if pass == "" {
+			return ParsedNode{}, false
+		}
 		ob["type"] = "hysteria2"
-		ob["password"] = strVal(p, "password", "auth")
+		ob["password"] = pass
 		ob["tls"] = buildClashTLS(p, true)
-		if obfs := strVal(p, "obfs"); obfs != "" {
+		if obfs := strVal(p, "obfs"); obfs != "" && !strings.EqualFold(obfs, "none") {
 			ob["obfs"] = map[string]any{
 				"type":     obfs,
 				"password": strVal(p, "obfs-password"),
@@ -330,15 +350,17 @@ func buildClashTLS(p map[string]any, enabled bool) map[string]any {
 		}
 	}
 	if ro := mapVal(p, "reality-opts"); ro != nil {
-		tls["reality"] = map[string]any{
-			"enabled":    true,
-			"public_key": strVal(ro, "public-key"),
-			"short_id":   strVal(ro, "short-id"),
-		}
-		if _, hasUTLS := tls["utls"]; !hasUTLS {
-			tls["utls"] = map[string]any{
-				"enabled":     true,
-				"fingerprint": "chrome",
+		if pubKey := strVal(ro, "public-key"); pubKey != "" {
+			tls["reality"] = map[string]any{
+				"enabled":    true,
+				"public_key": pubKey,
+				"short_id":   strVal(ro, "short-id"),
+			}
+			if _, hasUTLS := tls["utls"]; !hasUTLS {
+				tls["utls"] = map[string]any{
+					"enabled":     true,
+					"fingerprint": "chrome",
+				}
 			}
 		}
 	}
@@ -398,7 +420,7 @@ func parseSingleURI(line string) (ParsedNode, bool) {
 
 func parseVLESSURI(raw string) (ParsedNode, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
 	port, _ := strconv.Atoi(u.Port())
@@ -425,8 +447,23 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 			"enabled":  true,
 			"insecure": q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
 		}
-		if sni := q.Get("sni"); sni != "" {
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = q.Get("peer")
+		}
+		if sni != "" {
 			tls["server_name"] = sni
+		}
+		if alpnRaw := q.Get("alpn"); alpnRaw != "" {
+			var alpn []string
+			for _, part := range strings.Split(alpnRaw, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					alpn = append(alpn, p)
+				}
+			}
+			if len(alpn) > 0 {
+				tls["alpn"] = alpn
+			}
 		}
 		fp := q.Get("fp")
 		if fp == "" && sec == "reality" {
@@ -436,9 +473,13 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 			tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 		}
 		if sec == "reality" {
+			pbk := q.Get("pbk")
+			if pbk == "" {
+				return ParsedNode{}, false
+			}
 			tls["reality"] = map[string]any{
 				"enabled":    true,
-				"public_key": q.Get("pbk"),
+				"public_key": pbk,
 				"short_id":   q.Get("sid"),
 			}
 		}
@@ -453,7 +494,7 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 
 func parseTrojanURI(raw string) (ParsedNode, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
 	port, _ := strconv.Atoi(u.Port())
@@ -469,7 +510,11 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 		"enabled":  true,
 		"insecure": q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
 	}
-	if sni := q.Get("sni"); sni != "" {
+	sni := q.Get("sni")
+	if sni == "" {
+		sni = q.Get("peer")
+	}
+	if sni != "" {
 		tls["server_name"] = sni
 	}
 	if fp := q.Get("fp"); fp != "" {
@@ -491,7 +536,7 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 
 func parseHy2URI(raw string) (ParsedNode, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
 	port, _ := strconv.Atoi(u.Port())
@@ -521,7 +566,7 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 		"password":    pass,
 		"tls":         tls,
 	}
-	if obfs := q.Get("obfs"); obfs != "" {
+	if obfs := q.Get("obfs"); obfs != "" && !strings.EqualFold(obfs, "none") {
 		ob["obfs"] = map[string]any{
 			"type":     obfs,
 			"password": q.Get("obfs-password"),
@@ -532,10 +577,21 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 }
 
 func parseSSURI(raw string) (ParsedNode, bool) {
-	body := strings.TrimPrefix(raw, "ss://")
+	return parseSSURIDepth(raw, 0)
+}
+
+func parseSSURIDepth(raw string, depth int) (ParsedNode, bool) {
+	if depth > 2 || len(raw) <= len("ss://") {
+		return ParsedNode{}, false
+	}
+	body := raw[len("ss://"):]
 	name := ""
 	if idx := strings.Index(body, "#"); idx != -1 {
-		name, _ = url.QueryUnescape(body[idx+1:])
+		if unescaped, err := url.PathUnescape(body[idx+1:]); err == nil {
+			name = unescaped
+		} else {
+			name = body[idx+1:]
+		}
 		body = body[:idx]
 	}
 	if idx := strings.Index(body, "?"); idx != -1 {
@@ -550,6 +606,8 @@ func parseSSURI(raw string) (ParsedNode, bool) {
 		hostPort := body[at+1:]
 		if dec, ok := tryBase64Decode(userInfo); ok && strings.Contains(dec, ":") {
 			userInfo = dec
+		} else if unescaped, err := url.PathUnescape(userInfo); err == nil {
+			userInfo = unescaped
 		}
 		parts := strings.SplitN(userInfo, ":", 2)
 		if len(parts) != 2 {
@@ -562,8 +620,8 @@ func parseSSURI(raw string) (ParsedNode, bool) {
 		}
 		host = u.Hostname()
 		port, _ = strconv.Atoi(u.Port())
-	} else if dec, ok := tryBase64Decode(body); ok {
-		return parseSSURI("ss://" + dec + "#" + url.QueryEscape(name))
+	} else if dec, ok := tryBase64Decode(body); ok && strings.Contains(dec, "@") {
+		return parseSSURIDepth("ss://"+dec+"#"+url.PathEscape(name), depth+1)
 	}
 
 	if host == "" || port <= 0 || method == "" {
@@ -588,7 +646,11 @@ func parseVMessURI(raw string) (ParsedNode, bool) {
 	body := raw[len("vmess://"):]
 	fragName := ""
 	if idx := strings.Index(body, "#"); idx != -1 {
-		fragName, _ = url.QueryUnescape(body[idx+1:])
+		if unescaped, err := url.PathUnescape(body[idx+1:]); err == nil {
+			fragName = unescaped
+		} else {
+			fragName = body[idx+1:]
+		}
 		body = body[:idx]
 	}
 
@@ -823,6 +885,9 @@ func parseHTTPURI(raw string) (ParsedNode, bool) {
 		"type":        "http",
 		"server":      u.Hostname(),
 		"server_port": port,
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		ob["tls"] = map[string]any{"enabled": true}
 	}
 	if u.User != nil && u.User.Username() != "" {
 		ob["username"] = u.User.Username()

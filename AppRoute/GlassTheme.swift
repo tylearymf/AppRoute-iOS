@@ -8,28 +8,15 @@ enum GlassTheme {
     static let mint = Color(uiColor: .systemGreen)
     static let coral = Color(uiColor: .systemRed)
 
+    static let cardRadius: CGFloat = 18
+    static let heroRadius: CGFloat = 20
+
     static var pageBackground: Color {
         Color(uiColor: .systemGroupedBackground)
     }
 
     static var cardBackground: Color {
         Color(uiColor: .secondarySystemGroupedBackground)
-    }
-}
-
-// Kept for call-site compatibility. The background is intentionally plain so
-// native Liquid Glass materials remain legible and understated.
-struct AuroraBackground: View {
-    var body: some View {
-        GlassTheme.pageBackground
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-    }
-}
-
-extension View {
-    func glassCanvas() -> some View {
-        background(GlassTheme.pageBackground.ignoresSafeArea())
     }
 }
 
@@ -59,6 +46,7 @@ struct LiquidGlassModifier<S: Shape>: ViewModifier {
     private func nativeGlass(_ content: Content) -> some View {
         let glass: Glass = {
             var value: Glass = .regular
+            if let tint { value = value.tint(tint) }
             if interactive { value = value.interactive() }
             return value
         }()
@@ -72,12 +60,12 @@ struct LiquidGlassModifier<S: Shape>: ViewModifier {
                 ZStack {
                     shape.fill(.regularMaterial)
                     if let tint {
-                        shape.fill(tint.opacity(0.03))
+                        shape.fill(tint.opacity(0.05))
                     }
                 }
             }
             .overlay {
-                shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                shape.stroke(Color.primary.opacity(borderStrength), lineWidth: 0.5)
             }
             .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
     }
@@ -121,9 +109,9 @@ extension View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             if prominent {
-                self.buttonStyle(.glassProminent)
+                self.buttonStyle(.glassProminent).tint(tint)
             } else {
-                self.buttonStyle(.glass)
+                self.buttonStyle(.glass).tint(tint)
             }
         } else {
             self.buttonStyle(GlassFallbackButtonStyle(prominent: prominent, tint: tint))
@@ -148,6 +136,7 @@ struct GlassSegmentedControl<Value: Hashable>: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                let isSelected = selection == option.value
                 Button {
                     selection = option.value
                 } label: {
@@ -155,17 +144,18 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                         if let icon = option.icon {
                             Image(systemName: icon)
                                 .font(.caption2.weight(.semibold))
+                                .foregroundStyle(isSelected ? tint : Color.secondary)
                         }
                         Text(option.title)
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .background {
-                        if selection == option.value {
+                        if isSelected {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(Color(uiColor: .systemBackground))
                                 .shadow(color: Color.black.opacity(0.06), radius: 3, y: 1)
@@ -173,6 +163,7 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2)
@@ -198,12 +189,12 @@ extension View {
 // MARK: - Cards & Labels
 
 struct GlassCard<Content: View>: View {
-    var cornerRadius: CGFloat = 20
+    var cornerRadius: CGFloat = GlassTheme.cardRadius
     var padding: CGFloat = 16
     var tint: Color? = nil
     var content: Content
 
-    init(cornerRadius: CGFloat = 20, padding: CGFloat = 16, tint: Color? = nil, @ViewBuilder content: () -> Content) {
+    init(cornerRadius: CGFloat = GlassTheme.cardRadius, padding: CGFloat = 16, tint: Color? = nil, @ViewBuilder content: () -> Content) {
         self.cornerRadius = cornerRadius
         self.padding = padding
         self.tint = tint
@@ -211,12 +202,25 @@ struct GlassCard<Content: View>: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 12) {
             content
         }
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .background {
+            ZStack {
+                shape.fill(GlassTheme.cardBackground)
+                if let tint {
+                    shape.fill(tint.opacity(0.05))
+                }
+            }
+        }
+        .overlay {
+            if let tint {
+                shape.stroke(tint.opacity(0.24), lineWidth: 0.75)
+            }
+        }
     }
 }
 
@@ -320,13 +324,13 @@ struct GlassEmptyState: View {
     let icon: String
     let title: String
     let message: String
-    var color: Color = GlassTheme.accent
+    var color: Color = .secondary
 
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.title2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(color.opacity(0.85))
             Text(title)
                 .font(.subheadline.weight(.medium))
             Text(message)

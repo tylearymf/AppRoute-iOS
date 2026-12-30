@@ -15,6 +15,8 @@ private struct ParsedRuleStatsPayload: Codable {
         let proxyCount: Int
         let rejectCount: Int
         let ruleSetCount: Int
+        let ruleSetSuccessCount: Int?
+        let ruleSetFailedCount: Int?
         let hasGeoIPCN: Bool
     }
 }
@@ -36,7 +38,7 @@ struct RuleConfigSheet: View {
     let currentProxyCount: Int
     let currentRejectCount: Int
     let currentHasGeoIPCN: Bool
-    let onApply: (_ name: String, _ sourceURL: String?, _ compiledJSON: String, _ directCount: Int, _ proxyCount: Int, _ rejectCount: Int, _ hasGeoIPCN: Bool) -> Void
+    let onApply: (_ name: String, _ sourceURL: String?, _ compiledJSON: String, _ directCount: Int, _ proxyCount: Int, _ rejectCount: Int, _ hasGeoIPCN: Bool, _ failedRuleSets: Int) -> Void
 
     @State private var inputMode: RuleInputMode = .presets
     @State private var confURL: String
@@ -91,7 +93,7 @@ struct RuleConfigSheet: View {
         currentProxyCount: Int,
         currentRejectCount: Int,
         currentHasGeoIPCN: Bool,
-        onApply: @escaping (_ name: String, _ sourceURL: String?, _ compiledJSON: String, _ directCount: Int, _ proxyCount: Int, _ rejectCount: Int, _ hasGeoIPCN: Bool) -> Void
+        onApply: @escaping (_ name: String, _ sourceURL: String?, _ compiledJSON: String, _ directCount: Int, _ proxyCount: Int, _ rejectCount: Int, _ hasGeoIPCN: Bool, _ failedRuleSets: Int) -> Void
     ) {
         self.currentProfileName = currentProfileName
         self.currentSourceURL = currentSourceURL
@@ -150,7 +152,7 @@ struct RuleConfigSheet: View {
                         }
 
                         if let errorMsg {
-                            GlassCard(cornerRadius: 20, padding: 14, tint: GlassTheme.coral) {
+                            GlassCard(padding: 14, tint: GlassTheme.coral) {
                                 Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption)
                                     .foregroundStyle(GlassTheme.coral)
@@ -223,7 +225,7 @@ struct RuleConfigSheet: View {
     private var presetsSection: some View {
         VStack(spacing: 12) {
             ForEach(recommendedSources) { source in
-                GlassCard(cornerRadius: 20, padding: 15) {
+                GlassCard(padding: 15) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -329,8 +331,11 @@ struct RuleConfigSheet: View {
     // MARK: - Actions
 
     private func fetchAndCompile(urlString: String, profileName: String) {
-        guard let url = URL(string: urlString) else {
-            errorMsg = "配置链接格式无效"
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            errorMsg = "配置链接格式无效，仅支持 http:// 或 https://"
             return
         }
         isLoading = true
@@ -338,11 +343,17 @@ struct RuleConfigSheet: View {
         errorMsg = nil
         var req = URLRequest(url: url, timeoutInterval: 25)
         req.setValue("Shadowrocket/2000", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { data, _, err in
+        URLSession.shared.dataTask(with: req) { data, response, err in
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
                 if let err {
                     isLoading = false
                     errorMsg = "下载失败: \(err.localizedDescription)"
+                    return
+                }
+                if statusCode != 0 && !(200...299).contains(statusCode) {
+                    isLoading = false
+                    errorMsg = "规则服务器返回 HTTP \(statusCode)，未覆盖当前配置"
                     return
                 }
                 guard let data, let text = String(data: data, encoding: .utf8), !text.isEmpty else {
@@ -350,7 +361,7 @@ struct RuleConfigSheet: View {
                     errorMsg = "配置文件内容为空"
                     return
                 }
-                compileConfText(text, profileName: profileName, sourceURL: urlString, fetchRuleSets: true)
+                compileConfText(text, profileName: profileName, sourceURL: trimmed, fetchRuleSets: true)
             }
         }.resume()
     }
@@ -397,7 +408,8 @@ struct RuleConfigSheet: View {
                     parsed.stats.directCount,
                     parsed.stats.proxyCount,
                     parsed.stats.rejectCount,
-                    parsed.stats.hasGeoIPCN
+                    parsed.stats.hasGeoIPCN,
+                    parsed.stats.ruleSetFailedCount ?? 0
                 )
                 dismiss()
             }

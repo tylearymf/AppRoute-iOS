@@ -40,15 +40,25 @@ private func fieldLabel(_ text: String) -> Text {
 struct ImportSubscriptionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var subURL: String
+    @State private var sourceName = ""
     @State private var rawContent = ""
     @State private var replaceExisting = true
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var inputMode: SubscriptionInputMode = .url
-    let onImport: ([ProxyNode], String?, Bool) -> Void
+    @State private var previewResult: SubscriptionImportResult?
+    @State private var pendingResult: SubscriptionImportResult?
+    @State private var showAnomalyAlert = false
+    let initialSources: [SubscriptionSource]
+    let onImport: (SubscriptionImportResult) -> Void
 
-    init(initialURL: String, onImport: @escaping ([ProxyNode], String?, Bool) -> Void) {
+    init(
+        initialURL: String,
+        initialSources: [SubscriptionSource] = [],
+        onImport: @escaping (SubscriptionImportResult) -> Void
+    ) {
         _subURL = State(initialValue: initialURL)
+        self.initialSources = initialSources
         self.onImport = onImport
     }
 
@@ -56,93 +66,38 @@ struct ImportSubscriptionSheet: View {
         NavigationStack {
             ZStack {
                 Color(uiColor: .systemGroupedBackground)
+                    .ignoresSafeArea()
                 sheetScroll {
                     GlassSheetHeader(
-                        icon: "square.and.arrow.down.fill",
-                        title: "扩充你的节点池",
-                        message: "支持 Clash YAML、Base64 订阅及 VLESS / Trojan / VMess / SS / Hysteria2 等分享链接。",
+                        icon: "square.and.arrow.down",
+                        title: "导入订阅或节点",
+                        message: "支持多订阅来源、Clash YAML、Base64 与常见分享链接；自动识别套餐提示伪节点并合并重复节点。",
                         tint: GlassTheme.accent
                     )
 
                     GlassSegmentedControl(
                         options: [
-                            .init(value: SubscriptionInputMode.url, title: "订阅 / 单条链接", icon: "link"),
-                            .init(value: SubscriptionInputMode.text, title: "批量粘贴内容", icon: "doc.on.clipboard")
+                            .init(value: SubscriptionInputMode.url, title: "订阅链接", icon: "link"),
+                            .init(value: SubscriptionInputMode.text, title: "批量文本", icon: "doc.on.clipboard")
                         ],
                         selection: $inputMode,
                         tint: GlassTheme.accent
                     )
+                    .onChange(of: inputMode) { _, _ in previewResult = nil }
 
                     if inputMode == .url {
-                        GlassCard(tint: GlassTheme.accent) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                fieldLabel("订阅地址或分享链接")
-                                TextField("https://... 或 vmess:// / vless:// / trojan://", text: $subURL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .keyboardType(.URL)
-                                    .font(.callout.monospaced())
-                                    .glassField()
-
-                                Button { fetchAndParseURL() } label: {
-                                    HStack(spacing: 8) {
-                                        if isLoading { ProgressView().controlSize(.small).tint(.white) }
-                                        Label(isLoading ? "正在拉取并解析…" : "拉取并导入", systemImage: "arrow.down.circle.fill")
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                }
-                                .glassButton(prominent: true, tint: GlassTheme.accent)
-                                .disabled(subURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
-
-                                Text("非 http(s) 开头的链接会直接按分享链接或节点文本解析，不发起网络请求。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        urlImportCard
                     } else {
-                        GlassCard(tint: GlassTheme.accent) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    fieldLabel("多行分享链接或 Clash YAML")
-                                    Spacer()
-                                    Button("清空") { rawContent = "" }
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(GlassTheme.accent)
-                                        .disabled(rawContent.isEmpty)
-                                }
-                                TextEditor(text: $rawContent)
-                                    .scrollContentBackground(.hidden)
-                                    .frame(minHeight: 160)
-                                    .font(.caption.monospaced())
-                                    .padding(6)
-                                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                Button { parseText(rawContent, sourceURL: nil) } label: {
-                                    Label("解析并导入内容", systemImage: "wand.and.stars")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .glassButton(prominent: true, tint: GlassTheme.accent)
-                                .disabled(rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
-                            }
-                        }
+                        textImportCard
                     }
 
-                    GlassCard(cornerRadius: 22, padding: 16) {
-                        Toggle(isOn: $replaceExisting) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("覆盖现有节点列表")
-                                    .font(.subheadline.weight(.medium))
-                                Text(replaceExisting ? "导入后替换当前全部节点" : "合并导入并自动跳过相同节点 ID")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .tint(GlassTheme.accent)
+                    if let previewResult {
+                        analysisPreviewCard(previewResult)
                     }
 
                     if let errorMsg {
-                        GlassCard(cornerRadius: 22, padding: 16, tint: GlassTheme.coral) {
-                            Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
+                        GlassCard(padding: 16, tint: GlassTheme.coral) {
+                            Label(errorMsg, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(GlassTheme.coral)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -151,75 +106,261 @@ struct ImportSubscriptionSheet: View {
                 }
             }
             .glassSheetNavigation("导入订阅 / 节点") { dismiss() }
+            .alert("本次节点数大幅减少", isPresented: $showAnomalyAlert) {
+                Button("取消", role: .cancel) { pendingResult = nil }
+                Button("仍然更新", role: .destructive) {
+                    if let pendingResult { onImport(pendingResult) }
+                    pendingResult = nil
+                    dismiss()
+                }
+            } message: {
+                if let result = pendingResult, let oldCount = previousNodeCount(for: result.sourceURL) {
+                    Text("上次该订阅有 \(oldCount) 个节点，本次只有 \(result.nodes.count) 个。这可能是订阅临时异常，确定继续替换该来源的节点吗？")
+                } else {
+                    Text("确定继续导入吗？")
+                }
+            }
         }
+    }
+
+    private var urlImportCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                fieldLabel("订阅备注名（可选）")
+                TextField("例如：机场 A · 主力订阅", text: $sourceName)
+                    .glassField()
+
+                fieldLabel("订阅地址或分享链接")
+                TextField("https://... 或 vmess:// / vless:// / trojan://", text: $subURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.callout.monospaced())
+                    .glassField()
+                    .onChange(of: subURL) { _, _ in previewResult = nil }
+
+                Button { fetchAndParseURL() } label: {
+                    HStack(spacing: 8) {
+                        if isLoading { ProgressView().controlSize(.small) }
+                        Label(isLoading ? "正在拉取并分析…" : "拉取并分析", systemImage: "arrow.down.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .glassButton(prominent: true)
+                .disabled(subURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+
+                Text("http(s) 订阅作为独立来源管理：更新时只替换该来源的节点，不影响其他订阅和手动添加的节点。非 http(s) 链接按普通文本解析。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var textImportCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    fieldLabel("多行分享链接或 Clash YAML")
+                    Spacer()
+                    Button("清空") { rawContent = ""; previewResult = nil }
+                        .font(.caption)
+                        .foregroundStyle(GlassTheme.accent)
+                        .disabled(rawContent.isEmpty)
+                }
+                TextEditor(text: $rawContent)
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 150)
+                    .font(.caption.monospaced())
+                    .padding(6)
+                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onChange(of: rawContent) { _, _ in previewResult = nil }
+
+                Button { analyzeText(rawContent, sourceURL: nil, userInfo: nil) } label: {
+                    Label(isLoading ? "正在分析…" : "分析内容", systemImage: "doc.text.magnifyingglass")
+                        .frame(maxWidth: .infinity)
+                }
+                .glassButton(prominent: true)
+                .disabled(rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+
+                Toggle(isOn: $replaceExisting) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("覆盖现有全部节点").font(.subheadline.weight(.medium))
+                        Text(replaceExisting ? "确认后替换当前节点池（含所有来源）" : "合并导入并刷新同 ID 节点配置")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .tint(GlassTheme.accent)
+            }
+        }
+    }
+
+    private func analysisPreviewCard(_ result: SubscriptionImportResult) -> some View {
+        GlassCard {
+            GlassSectionHeader("解析体检报告", subtitle: "确认无误后才会写入节点池", icon: "checklist") {
+                Button("重新分析") { previewResult = nil }
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                reportStat("原始", result.rawCount)
+                reportStat("有效", result.nodes.count)
+                reportStat("过滤提示", result.filteredInfoCount)
+                reportStat("合并重复", result.duplicateCount)
+            }
+            if let info = result.userInfo {
+                Text("套餐用量：已用 \(formatGB(info.used))，共 \(formatGB(info.total))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if result.filteredInfoCount > 0 || result.duplicateCount > 0 {
+                Text("已自动隐藏流量/到期/官网提示条目，并合并同协议、同地址、同端口的重复节点。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if let sourceURL = result.sourceURL, let oldCount = previousNodeCount(for: sourceURL), isSuspiciousDrop(from: oldCount, to: result.nodes.count) {
+                Label("节点数较上次的 \(oldCount) 个明显减少，确认前请核对订阅是否正常。", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                attemptImport(result)
+            } label: {
+                Text(result.sourceURL != nil ? "确认导入并加入订阅来源" : "确认导入")
+                    .frame(maxWidth: .infinity)
+            }
+            .glassButton(prominent: true)
+        }
+    }
+
+    private func reportStat(_ title: String, _ value: Int) -> some View {
+        VStack(spacing: 4) {
+            Text("\(value)").font(.headline.monospacedDigit())
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 9)
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func fetchAndParseURL() {
         let trimmed = subURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
-            parseText(trimmed, sourceURL: nil)
+            analyzeText(trimmed, sourceURL: nil, userInfo: nil)
             return
         }
-        guard let url = URL(string: trimmed) else {
+        guard let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty else {
             errorMsg = "订阅链接格式无效"
             return
         }
         isLoading = true
         errorMsg = nil
+        previewResult = nil
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { data, _, err in
+        URLSession.shared.dataTask(with: req) { data, response, err in
+            let headerInfo: SubscriptionUserInfo?
+            let httpError: String?
+            if let http = response as? HTTPURLResponse {
+                httpError = (http.statusCode >= 200 && http.statusCode < 300) ? nil : "订阅服务器返回 HTTP \(http.statusCode)"
+                let header = http.value(forHTTPHeaderField: "subscription-userinfo") ?? ""
+                headerInfo = header.isEmpty ? nil : SubscriptionUserInfo(header: header)
+            } else {
+                httpError = nil
+                headerInfo = nil
+            }
             DispatchQueue.main.async {
-                isLoading = false
+                self.isLoading = false
                 if let err {
-                    errorMsg = "网络请求失败: \(err.localizedDescription)"
+                    self.errorMsg = "网络请求失败: \(err.localizedDescription)"
+                    return
+                }
+                if let httpError {
+                    self.errorMsg = httpError
                     return
                 }
                 guard let data, let text = String(data: data, encoding: .utf8), !text.isEmpty else {
-                    errorMsg = "订阅返回内容为空"
+                    self.errorMsg = "订阅返回内容为空"
                     return
                 }
-                parseText(text, sourceURL: trimmed)
+                self.analyzeText(text, sourceURL: trimmed, userInfo: headerInfo)
             }
         }.resume()
     }
 
-    private func parseText(_ text: String, sourceURL: String?) {
-        var parseErr: NSError?
-        let jsonStr = ApproutecoreParseSubscription(text, &parseErr)
-        if let parseErr {
-            errorMsg = parseErr.localizedDescription
-            return
+    private func analyzeText(_ text: String, sourceURL: String?, userInfo: SubscriptionUserInfo?) {
+        isLoading = true
+        errorMsg = nil
+        previewResult = nil
+        let fallbackName = defaultSourceName(for: sourceURL)
+        let customName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldReplace = sourceURL != nil ? true : (inputMode == .text ? replaceExisting : false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var parseErr: NSError?
+            let jsonStr = ApproutecoreAnalyzeSubscription(text, &parseErr)
+            DispatchQueue.main.async {
+                isLoading = false
+                if let parseErr {
+                    errorMsg = parseErr.localizedDescription
+                    return
+                }
+                guard let data = jsonStr.data(using: .utf8),
+                      let report = try? JSONDecoder().decode(SubscriptionAnalysisPayload.self, from: data),
+                      !report.nodes.isEmpty else {
+                    errorMsg = "解析结果为空"
+                    return
+                }
+                let nodes = report.nodes.map {
+                    ProxyNode(
+                        id: $0.id, name: $0.name, protocolType: $0.protocolType,
+                        host: $0.host, port: UInt16(clamping: $0.port), outboundJSON: $0.outboundJSON
+                    )
+                }
+                previewResult = SubscriptionImportResult(
+                    nodes: nodes,
+                    sourceURL: sourceURL,
+                    sourceName: customName.isEmpty ? fallbackName : customName,
+                    replaceExisting: shouldReplace,
+                    userInfo: userInfo,
+                    rawCount: report.rawCount,
+                    filteredInfoCount: report.filteredInfoCount,
+                    duplicateCount: report.duplicateCount
+                )
+            }
         }
-        guard let data = jsonStr.data(using: .utf8),
-              let parsed = try? JSONDecoder().decode([ParsedGoNode].self, from: data),
-              !parsed.isEmpty else {
-            errorMsg = "未解析出任何有效节点"
-            return
-        }
-        let nodes = parsed.map {
-            ProxyNode(
-                id: $0.id,
-                name: $0.name,
-                protocolType: $0.protocolType,
-                host: $0.host,
-                port: UInt16(clamping: $0.port),
-                outboundJSON: $0.outboundJSON
-            )
-        }
-        onImport(nodes, sourceURL, replaceExisting)
-        dismiss()
     }
-}
 
-private struct ParsedGoNode: Codable {
-    let id: String
-    let name: String
-    let protocolType: String
-    let host: String
-    let port: Int
-    let outboundJSON: String
+    private func attemptImport(_ result: SubscriptionImportResult) {
+        if let oldCount = previousNodeCount(for: result.sourceURL), isSuspiciousDrop(from: oldCount, to: result.nodes.count) {
+            pendingResult = result
+            showAnomalyAlert = true
+        } else {
+            onImport(result)
+            dismiss()
+        }
+    }
+
+    private func previousNodeCount(for sourceURL: String?) -> Int? {
+        guard let sourceURL else { return nil }
+        if let source = initialSources.first(where: { $0.url == sourceURL }) {
+            return source.lastNodeCount > 0 ? source.lastNodeCount : nil
+        }
+        return nil
+    }
+
+    private func isSuspiciousDrop(from old: Int, to new: Int) -> Bool {
+        guard old >= 10, new < old else { return false }
+        return new <= old / 2 || (old - new >= 20 && Double(new) / Double(old) < 0.7)
+    }
+
+    private func defaultSourceName(for urlString: String?) -> String {
+        if let urlString, let existing = initialSources.first(where: { $0.url == urlString }) {
+            return existing.name
+        }
+        guard let urlString, let url = URL(string: urlString), let host = url.host else { return "分享链接导入" }
+        return host
+    }
+
+    private func formatGB(_ bytes: Int64) -> String {
+        String(format: "%.2f GB", Double(bytes) / 1_073_741_824)
+    }
 }
 
 // MARK: - Full-Port Local VPN Scanner Sheet
@@ -267,6 +408,7 @@ struct ScanLocalVPNSheet: View {
         NavigationStack {
             ZStack {
                 Color(uiColor: .systemGroupedBackground)
+                    .ignoresSafeArea()
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "antenna.radiowaves.left.and.right",
@@ -275,7 +417,7 @@ struct ScanLocalVPNSheet: View {
                         tint: GlassTheme.accent
                     )
 
-                    GlassCard(tint: GlassTheme.accent) {
+                    GlassCard {
                         VStack(spacing: 14) {
                             if isScanning {
                                 HStack(spacing: 12) {
@@ -303,7 +445,7 @@ struct ScanLocalVPNSheet: View {
                     }
 
                     if let errorMsg {
-                        GlassCard(cornerRadius: 22, padding: 16, tint: .orange) {
+                        GlassCard(padding: 16, tint: .orange) {
                             Label(errorMsg, systemImage: "info.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
@@ -344,7 +486,7 @@ struct ScanLocalVPNSheet: View {
                     }
 
                     if !otherOpenPorts.isEmpty {
-                        GlassCard(cornerRadius: 24, padding: 16) {
+                        GlassCard(padding: 16) {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) { showOtherOpenPorts.toggle() }
                             } label: {
@@ -401,7 +543,7 @@ struct ScanLocalVPNSheet: View {
     }
 
     private func verifiedPortCard(_ item: ScannedLocalPort) -> some View {
-        GlassCard(cornerRadius: 26, padding: 18, tint: GlassTheme.mint) {
+        GlassCard(padding: 18, tint: GlassTheme.mint) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("127.0.0.1:\(item.port)")
@@ -477,16 +619,23 @@ struct AddNodeSheet: View {
     @State private var password = ""
     let onAdd: (ProxyNode) -> Void
 
+    private var parsedPort: UInt16? {
+        let trimmed = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = UInt16(trimmed), value > 0 else { return nil }
+        return value
+    }
+
     private var canSave: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        UInt16(port) != nil
+        parsedPort != nil
     }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color(uiColor: .systemGroupedBackground)
+                    .ignoresSafeArea()
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "server.rack",
@@ -495,7 +644,7 @@ struct AddNodeSheet: View {
                         tint: GlassTheme.accent
                     )
 
-                    GlassCard(tint: GlassTheme.accent) {
+                    GlassCard {
                         VStack(alignment: .leading, spacing: 14) {
                             VStack(alignment: .leading, spacing: 7) {
                                 fieldLabel("节点名称")
@@ -544,8 +693,8 @@ struct AddNodeSheet: View {
                         }
                     }
 
-                    if UInt16(port) == nil {
-                        Text("端口需为 0~65535 之间的整数")
+                    if !port.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parsedPort == nil {
+                        Text("端口需为 1~65535 之间的整数")
                             .font(.caption)
                             .foregroundStyle(GlassTheme.coral)
                     }
@@ -564,13 +713,16 @@ struct AddNodeSheet: View {
     }
 
     private func save() {
-        guard let portNum = UInt16(port), !name.isEmpty, !host.isEmpty else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let portNum = parsedPort, !trimmedName.isEmpty, !trimmedHost.isEmpty else { return }
         onAdd(ProxyNode(
-            name: name,
+            name: trimmedName,
             protocolType: proto.rawValue,
-            host: host,
+            host: trimmedHost,
             port: portNum,
-            username: username,
+            username: trimmedUser,
             password: password
         ))
         dismiss()
@@ -646,6 +798,7 @@ struct AddRuleSheet: View {
         NavigationStack {
             ZStack {
                 Color(uiColor: .systemGroupedBackground)
+                    .ignoresSafeArea()
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "arrow.triangle.branch",
@@ -688,7 +841,14 @@ struct AddRuleSheet: View {
                             if selectedMode != .direct {
                                 VStack(alignment: .leading, spacing: 7) {
                                     fieldLabel(selectedMode == .rule ? "命中代理规则时的出站节点" : "全部流量出站节点")
-                                    targetNodeMenu
+                                    if nodes.isEmpty {
+                                        Label("节点池为空，保存后将按直连处理，请先导入或添加代理节点。", systemImage: "info.circle")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        targetNodeMenu
+                                    }
                                 }
                             }
                         }
@@ -764,9 +924,6 @@ struct AddRuleSheet: View {
 
     private var targetNodeMenu: some View {
         Menu {
-            Button { selectedNodeId = AppRouteConstants.directNodeId } label: {
-                Label("直连 (DIRECT)", systemImage: selectedNodeId == AppRouteConstants.directNodeId ? "checkmark.circle.fill" : "network")
-            }
             ForEach(nodes) { node in
                 Button { selectedNodeId = node.id } label: {
                     HStack {
@@ -859,15 +1016,5 @@ struct AddRuleSheet: View {
         if lower.contains("instagram") { return "camera.fill" }
         if lower.contains("reddit") { return "flame.fill" }
         return "bubble.left.fill"
-    }
-
-    private func presetColor(for bundleId: String) -> Color {
-        let lower = bundleId.lowercased()
-        if lower.contains("safari") || lower.contains("chrome") { return .blue }
-        if lower.contains("telegraph") { return .cyan }
-        if lower.contains("youtube") { return .red }
-        if lower.contains("musically") || lower.contains("instagram") { return .pink }
-        if lower.contains("openai") || lower.contains("claude") || lower.contains("gemini") || lower.contains("grok") { return .purple }
-        return GlassTheme.accent
     }
 }

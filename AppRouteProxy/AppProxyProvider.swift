@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import NetworkExtension
 import Network
 import AppRouteCore
@@ -8,12 +9,14 @@ final class AppProxyProvider: NEAppProxyProvider {
     private let lock = NSLock()
     private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
     private var activeFlows: [String: NSHashTable<NEAppProxyFlow>] = [:]
+    private var activeTCPConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeUDPSessions: [ObjectIdentifier: UDPFlowSession] = [:]
     private let forwardQueue = DispatchQueue(label: "approute.proxy.forward", qos: .userInitiated, attributes: .concurrent)
 
     private let localSocksPort: UInt16 = 10808
     private let sessionSecret = UUID().uuidString
     private var lastCoreSignature = ""
+    private var lastGlobalRouteSignature = ""
 
     private struct ResolvedRoute {
         let mode: RouteMode
@@ -31,8 +34,72 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
     }
 
+    private final class TCPConnectionLifecycle {
+        private let lock = NSLock()
+        private var appReadClosed = false
+        private var remoteReadClosed = false
+        private var didFinish = false
+        private var connectTimeout: DispatchWorkItem?
+        private let onRelease: () -> Void
+
+        init(onRelease: @escaping () -> Void) {
+            self.onRelease = onRelease
+        }
+
+        func setConnectTimeout(_ work: DispatchWorkItem) {
+            lock.lock()
+            if didFinish {
+                lock.unlock()
+                work.cancel()
+                return
+            }
+            connectTimeout = work
+            lock.unlock()
+        }
+
+        func cancelConnectTimeout() {
+            lock.lock()
+            let work = connectTimeout
+            connectTimeout = nil
+            lock.unlock()
+            work?.cancel()
+        }
+
+        func markAppReadClosed() -> Bool {
+            lock.lock()
+            appReadClosed = true
+            let shouldCancel = !didFinish && remoteReadClosed
+            if shouldCancel { didFinish = true }
+            lock.unlock()
+            if shouldCancel { onRelease() }
+            return shouldCancel
+        }
+
+        func markRemoteReadClosed() -> Bool {
+            lock.lock()
+            remoteReadClosed = true
+            let shouldCancel = !didFinish && appReadClosed
+            if shouldCancel { didFinish = true }
+            lock.unlock()
+            if shouldCancel { onRelease() }
+            return shouldCancel
+        }
+
+        func forceFinish() -> Bool {
+            lock.lock()
+            let first = !didFinish
+            didFinish = true
+            let work = connectTimeout
+            connectTimeout = nil
+            lock.unlock()
+            work?.cancel()
+            if first { onRelease() }
+            return first
+        }
+    }
+
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
-        reloadConfigAndCore(forceRestart: true)
+        _ = reloadConfigAndCore(forceRestart: true)
         let running = ApproutecoreIsRunning()
         AppRouteStore.shared.appendLog(
             FlowLogEntry(
@@ -47,16 +114,18 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         closeAllFlows()
+        TrafficTracker.shared.flush()
         var stopErr: NSError?
         ApproutecoreStop(&stopErr)
         AppRouteStore.shared.appendLog(
             FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STOP", status: "已停止 (reason=\(reason.rawValue))")
         )
+        AppRouteStore.shared.flushLogs()
         completionHandler()
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        reloadConfigAndCore(forceRestart: false)
+        let reloadOutcome = reloadConfigAndCore(forceRestart: false)
         let msg = String(data: messageData, encoding: .utf8) ?? ""
         let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
         if msg == "__ping__" {
@@ -66,6 +135,21 @@ final class AppProxyProvider: NEAppProxyProvider {
             completionHandler?(Data("pong (\(coreState), \(config.nodes.count)节点)".utf8))
             return
         }
+        if let probeNodeId = extractProbeNodeID(from: msg), let reply = completionHandler {
+            let nodeId = probeNodeId
+            DispatchQueue.global(qos: .userInitiated).async {
+                var probeErr: NSError?
+                let json = ApproutecoreProbeOutbound(nodeId, 12, &probeErr)
+                if probeErr != nil && json.isEmpty {
+                    let fallback: [String: Any] = ["ok": false, "tag": nodeId, "error": probeErr?.localizedDescription ?? "出口检测失败"]
+                    let data = (try? JSONSerialization.data(withJSONObject: fallback)) ?? Data("{\"ok\":false}".utf8)
+                    reply(data)
+                } else {
+                    reply(Data(json.utf8))
+                }
+            }
+            return
+        }
         if !msg.isEmpty {
             let closed = closeFlows(for: msg)
             AppRouteStore.shared.appendLog(
@@ -73,7 +157,18 @@ final class AppProxyProvider: NEAppProxyProvider {
             )
             completionHandler?(Data("reloaded (\(coreState)), closed \(closed)".utf8))
         } else {
-            completionHandler?(Data("reloaded (\(coreState))".utf8))
+            var closed = 0
+            if reloadOutcome.shouldResetAllFlows {
+                closed = closeAllFlows()
+                if closed > 0 {
+                    AppRouteStore.shared.appendLog(
+                        FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "RELOAD", status: "全局配置更新，断开 \(closed) 条存量连接")
+                    )
+                }
+            } else {
+                AppRouteStore.shared.flushLogs()
+            }
+            completionHandler?(Data("reloaded (\(coreState))\(closed > 0 ? ", closed \(closed)" : "")".utf8))
         }
     }
 
@@ -96,6 +191,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                 bundleId: bundleId,
                 socksUsername: resolved.socksUsername,
                 routeLabel: resolved.logLabel,
+                routeID: resolved.node?.id ?? AppRouteConstants.directNodeId,
                 rejectQUIC443: shouldRejectQUIC,
                 useSingBox: ApproutecoreIsRunning(),
                 localSocksPort: localSocksPort,
@@ -116,18 +212,23 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     // MARK: - sing-box Core Lifecycle
-    private func reloadConfigAndCore(forceRestart: Bool) {
+    private func reloadConfigAndCore(forceRestart: Bool) -> (restartedCore: Bool, shouldResetAllFlows: Bool) {
         let fresh = AppRouteStore.shared.loadConfig()
         let compiledRules = AppRouteStore.shared.loadCompiledRulesJSON()
-        let nodesSig = (try? JSONEncoder().encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let sig = "\(nodesSig)|rules:\(compiledRules.count):\(compiledRules.hashValue)"
+        let sigEncoder = JSONEncoder()
+        sigEncoder.outputFormatting = [.sortedKeys]
+        let nodesSig = (try? sigEncoder.encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let sig = "\(nodesSig)|rules:\(compiledRules.count):\(compiledRules)"
+        let globalSig = "\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)"
 
         lock.lock()
         config = fresh
         let needRestart = forceRestart || sig != lastCoreSignature || !ApproutecoreIsRunning()
+        let globalChanged = !lastGlobalRouteSignature.isEmpty && globalSig != lastGlobalRouteSignature
         if needRestart {
             lastCoreSignature = sig
         }
+        lastGlobalRouteSignature = globalSig
         lock.unlock()
 
         if needRestart, let baseJSON = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
@@ -148,6 +249,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                 )
             }
         }
+        return (needRestart, needRestart || globalChanged)
     }
 
     // MARK: - TCP Forwarding
@@ -181,7 +283,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                 let privacy = NWParameters.PrivacyContext(description: "AppRoute-Fallback-\(bundleId)")
                 privacy.proxyConfigurations = [proxyConfig]
                 params.setPrivacyContext(privacy)
-                routeLabel = node.name
+                routeLabel = route.mode == .rule ? "\(node.name) [降级全局]" : node.name
             } else {
                 routeLabel = "DIRECT (核心未就绪)"
             }
@@ -189,27 +291,53 @@ final class AppProxyProvider: NEAppProxyProvider {
             routeLabel = "DIRECT"
         }
 
-        AppRouteStore.shared.appendLog(
+        AppRouteStore.shared.enqueueLog(
             FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, status: "TCP")
         )
 
+        let flowKey = ObjectIdentifier(flow)
         let connection = NWConnection(to: targetEndpoint, using: params)
-        connection.stateUpdateHandler = { [weak self] (state: NWConnection.State) in
-            switch state {
-            case .ready:
-                flow.open(withLocalEndpoint: nil) { openErr in
-                    if let openErr {
-                        connection.cancel()
-                        flow.closeReadWithError(openErr)
-                        flow.closeWriteWithError(openErr)
-                        return
-                    }
-                    self?.pump(flow: flow, connection: connection)
-                }
-            case .failed(let err):
+        lock.lock()
+        activeTCPConnections[flowKey] = connection
+        lock.unlock()
+
+        let lifecycle = TCPConnectionLifecycle { [weak self] in
+            self?.lock.lock()
+            self?.activeTCPConnections.removeValue(forKey: flowKey)
+            self?.lock.unlock()
+        }
+
+        let failFlow: (Error?) -> Void = { err in
+            if lifecycle.forceFinish() {
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
                 connection.cancel()
+            }
+        }
+
+        let timeoutWork = DispatchWorkItem {
+            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+        }
+        lifecycle.setConnectTimeout(timeoutWork)
+        forwardQueue.asyncAfter(deadline: .now() + 15, execute: timeoutWork)
+
+        connection.stateUpdateHandler = { [weak self] (state: NWConnection.State) in
+            switch state {
+            case .ready:
+                lifecycle.cancelConnectTimeout()
+                flow.open(withLocalEndpoint: nil) { openErr in
+                    if let openErr {
+                        failFlow(openErr)
+                        return
+                    }
+                    self?.pump(flow: flow, connection: connection, lifecycle: lifecycle, bundleId: bundleId, route: route, routeLabel: routeLabel)
+                }
+            case .waiting(let err):
+                failFlow(err)
+            case .failed(let err):
+                failFlow(err)
+            case .cancelled:
+                _ = lifecycle.forceFinish()
             default:
                 break
             }
@@ -218,22 +346,43 @@ final class AppProxyProvider: NEAppProxyProvider {
         return true
     }
 
-    private func pump(flow: NEAppProxyTCPFlow, connection: NWConnection) {
+    private func pump(
+        flow: NEAppProxyTCPFlow,
+        connection: NWConnection,
+        lifecycle: TCPConnectionLifecycle,
+        bundleId: String,
+        route: ResolvedRoute,
+        routeLabel: String
+    ) {
+        let routeID = route.node?.id ?? AppRouteConstants.directNodeId
+
+        func abortBoth(_ err: Error?) {
+            if lifecycle.forceFinish() {
+                flow.closeReadWithError(err)
+                flow.closeWriteWithError(err)
+                connection.cancel()
+            }
+        }
+
         func readFromApp() {
             flow.readData { data, err in
                 if let data, !data.isEmpty {
+                    TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: Int64(data.count), downloadBytes: 0)
                     connection.send(content: data, completion: .contentProcessed { sendErr in
                         if sendErr == nil {
                             readFromApp()
                         } else {
-                            flow.closeReadWithError(sendErr)
-                            flow.closeWriteWithError(sendErr)
-                            connection.cancel()
+                            abortBoth(sendErr)
                         }
                     })
+                } else if let err {
+                    abortBoth(err)
                 } else {
                     connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
-                    flow.closeReadWithError(err)
+                    flow.closeReadWithError(nil)
+                    if lifecycle.markAppReadClosed() {
+                        connection.cancel()
+                    }
                 }
             }
         }
@@ -241,23 +390,41 @@ final class AppProxyProvider: NEAppProxyProvider {
         func readFromRemote() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
                 if let data, !data.isEmpty {
+                    TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
                     flow.write(data) { writeErr in
-                        if writeErr == nil && !isComplete {
-                            readFromRemote()
+                        if let writeErr {
+                            abortBoth(writeErr)
+                        } else if isComplete {
+                            flow.closeWriteWithError(nil)
+                            if lifecycle.markRemoteReadClosed() {
+                                connection.cancel()
+                            }
                         } else {
-                            flow.closeWriteWithError(writeErr)
-                            connection.cancel()
+                            readFromRemote()
                         }
                     }
-                } else if isComplete || err != nil {
-                    flow.closeWriteWithError(err)
-                    connection.cancel()
+                } else if let err {
+                    abortBoth(err)
+                } else if isComplete {
+                    flow.closeWriteWithError(nil)
+                    if lifecycle.markRemoteReadClosed() {
+                        connection.cancel()
+                    }
+                } else {
+                    readFromRemote()
                 }
             }
         }
 
         readFromApp()
         readFromRemote()
+    }
+
+    private func extractProbeNodeID(from jsonString: String) -> String? {
+        guard let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["type"] as? String == "probe" else { return nil }
+        return obj["nodeID"] as? String ?? ""
     }
 
     private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String)? {
@@ -295,19 +462,25 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     private func trackFlow(_ flow: NEAppProxyFlow, bundleId: String) {
+        let key = bundleId.lowercased()
         lock.lock(); defer { lock.unlock() }
-        let table = activeFlows[bundleId] ?? NSHashTable<NEAppProxyFlow>.weakObjects()
+        let table = activeFlows[key] ?? NSHashTable<NEAppProxyFlow>.weakObjects()
         table.add(flow)
-        activeFlows[bundleId] = table
+        activeFlows[key] = table
     }
 
     private func closeFlows(for bundleId: String) -> Int {
+        let key = bundleId.lowercased()
         lock.lock()
-        let flows = activeFlows[bundleId]?.allObjects ?? []
-        activeFlows[bundleId] = nil
+        let flows = activeFlows[key]?.allObjects ?? []
+        activeFlows[key] = nil
+        let tcpConns = flows.compactMap { activeTCPConnections.removeValue(forKey: ObjectIdentifier($0)) }
         let udpToClose = flows.compactMap { activeUDPSessions.removeValue(forKey: ObjectIdentifier($0)) }
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for conn in tcpConns {
+            conn.cancel()
+        }
         for session in udpToClose {
             session.close(with: err)
         }
@@ -318,14 +491,20 @@ final class AppProxyProvider: NEAppProxyProvider {
         return flows.count
     }
 
-    private func closeAllFlows() {
+    @discardableResult
+    private func closeAllFlows() -> Int {
         lock.lock()
         let all = activeFlows.values.flatMap { $0.allObjects }
         activeFlows.removeAll()
+        let allTCP = Array(activeTCPConnections.values)
+        activeTCPConnections.removeAll()
         let allUDP = Array(activeUDPSessions.values)
         activeUDPSessions.removeAll()
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for conn in allTCP {
+            conn.cancel()
+        }
         for session in allUDP {
             session.close(with: err)
         }
@@ -333,5 +512,6 @@ final class AppProxyProvider: NEAppProxyProvider {
             f.closeReadWithError(err)
             f.closeWriteWithError(err)
         }
+        return all.count
     }
 }

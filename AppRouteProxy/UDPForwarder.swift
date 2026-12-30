@@ -11,6 +11,7 @@ final class UDPFlowSession {
     private let bundleId: String
     private let socksUsername: String?
     private let routeLabel: String
+    private let routeID: String
     private let rejectQUIC443: Bool
     private let useSingBox: Bool
     private let localSocksPort: UInt16
@@ -22,6 +23,19 @@ final class UDPFlowSession {
     private var isClosed = false
     private var loggedFirstPacket = false
     private var forwardedAnyNon443 = false
+    private var lastActivityTime = ProcessInfo.processInfo.systemUptime
+    private var idleTimer: DispatchSourceTimer?
+
+    private var effectiveRouteLabel: String {
+        if socksUsername != nil {
+            return useSingBox ? routeLabel : "DIRECT (UDP降级)"
+        }
+        return "DIRECT"
+    }
+
+    private var effectiveRouteID: String {
+        (socksUsername != nil && useSingBox) ? routeID : AppRouteConstants.directNodeId
+    }
 
     // SOCKS5 UDP Associate state
     private var socksControlConn: Network.NWConnection?
@@ -39,6 +53,7 @@ final class UDPFlowSession {
         bundleId: String,
         socksUsername: String?,
         routeLabel: String,
+        routeID: String,
         rejectQUIC443: Bool,
         useSingBox: Bool,
         localSocksPort: UInt16,
@@ -50,6 +65,7 @@ final class UDPFlowSession {
         self.bundleId = bundleId
         self.socksUsername = socksUsername
         self.routeLabel = routeLabel
+        self.routeID = routeID
         self.rejectQUIC443 = rejectQUIC443
         self.useSingBox = useSingBox
         self.localSocksPort = localSocksPort
@@ -59,6 +75,7 @@ final class UDPFlowSession {
     }
 
     func start() {
+        startIdleTimer()
         flow.open(withLocalEndpoint: nil) { [weak self] openErr in
             guard let self else { return }
             if let openErr {
@@ -69,6 +86,36 @@ final class UDPFlowSession {
         }
     }
 
+    private func startIdleTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let idle = ProcessInfo.processInfo.systemUptime - self.lastActivityTime
+            let closed = self.isClosed
+            self.lock.unlock()
+            if !closed && idle > 90 {
+                self.close(with: nil)
+            }
+        }
+        lock.lock()
+        if !isClosed {
+            idleTimer = timer
+            lock.unlock()
+            timer.resume()
+        } else {
+            lock.unlock()
+            timer.cancel()
+        }
+    }
+
+    private func touchActivity() {
+        lock.lock()
+        lastActivityTime = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+    }
+
     func close(with error: Error? = nil) {
         lock.lock()
         if isClosed {
@@ -76,15 +123,18 @@ final class UDPFlowSession {
             return
         }
         isClosed = true
+        let timer = idleTimer
         let ctrl = socksControlConn
         let relay = socksRelayConn
         let directs = Array(directConns.values)
+        idleTimer = nil
         socksControlConn = nil
         socksRelayConn = nil
         directConns.removeAll()
         pendingPackets.removeAll()
         lock.unlock()
 
+        timer?.cancel()
         ctrl?.cancel()
         relay?.cancel()
         for conn in directs {
@@ -109,17 +159,19 @@ final class UDPFlowSession {
                 return
             }
 
-            var rejectedOnly443 = true
+            var saw443 = false
+            var sawNon443 = false
             for i in 0..<datagrams.count {
                 guard let (host, port) = Self.extractHostPort(from: endpoints[i]) else { continue }
                 if self.rejectQUIC443 && port == 443 {
+                    saw443 = true
                     continue
                 }
-                rejectedOnly443 = false
+                sawNon443 = true
                 self.handleDatagram(host: host, port: port, data: datagrams[i])
             }
 
-            if rejectedOnly443 {
+            if saw443 && !sawNon443 {
                 self.lock.lock()
                 let hasForwarded = self.forwardedAnyNon443
                 self.lock.unlock()
@@ -145,15 +197,18 @@ final class UDPFlowSession {
             lock.unlock()
             return
         }
+        lastActivityTime = ProcessInfo.processInfo.systemUptime
         forwardedAnyNon443 = true
         let shouldLog = !loggedFirstPacket
         if shouldLog { loggedFirstPacket = true }
         lock.unlock()
 
+        let measuredRouteName = effectiveRouteLabel
+        TrafficTracker.shared.add(bundleId: bundleId, routeID: effectiveRouteID, routeName: measuredRouteName, uploadBytes: Int64(data.count), downloadBytes: 0)
+
         if shouldLog {
-            let label = (socksUsername != nil && useSingBox) ? routeLabel : "DIRECT"
-            AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
+            AppRouteStore.shared.enqueueLog(
+                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: measuredRouteName, status: "UDP")
             )
         }
 
@@ -194,30 +249,36 @@ final class UDPFlowSession {
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                conn.send(content: payload, completion: .contentProcessed { _ in })
-                self?.receiveDirectLoop(conn: conn, host: host, port: port)
-            case .failed:
+                self?.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
+            case .waiting, .failed:
                 self?.removeDirectConn(key: key)
             default:
                 break
             }
         }
         conn.start(queue: queue)
+        conn.send(content: payload, completion: .contentProcessed { _ in })
     }
 
-    private func receiveDirectLoop(conn: Network.NWConnection, host: String, port: UInt16) {
+    private func receiveDirectLoop(conn: Network.NWConnection, key: String, host: String, port: UInt16) {
         conn.receiveMessage { [weak self] data, _, _, err in
             guard let self else { return }
             self.lock.lock()
             let closed = self.isClosed
             self.lock.unlock()
-            if closed || err != nil { return }
+            if closed { return }
+            if err != nil {
+                self.removeDirectConn(key: key)
+                return
+            }
 
             if let data, !data.isEmpty {
+                self.touchActivity()
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
                 let ep = NetworkExtension.NWHostEndpoint(hostname: host, port: "\(port)")
                 self.flow.writeDatagrams([data], sentBy: [ep]) { _ in }
             }
-            self.receiveDirectLoop(conn: conn, host: host, port: port)
+            self.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
         }
     }
 
@@ -330,18 +391,46 @@ final class UDPFlowSession {
         let req = Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         ctrl.send(content: req, completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { self?.close(with: err); return }
-            ctrl.receive(minimumIncompleteLength: 10, maximumLength: 262) { data, _, _, rerr in
-                guard rerr == nil, let data, data.count >= 10, data[0] == 0x05, data[1] == 0x00 else {
+            ctrl.receive(minimumIncompleteLength: 4, maximumLength: 4) { hdr, _, _, rerr in
+                guard rerr == nil, let hdr, hdr.count == 4, hdr[0] == 0x05, hdr[1] == 0x00 else {
                     self.close(with: rerr)
                     return
                 }
-                guard let relayPort = Self.parseSocks5ReplyPort(data),
-                      let nwRelayPort = Network.NWEndpoint.Port(rawValue: relayPort) else {
-                    self.close(with: nil)
-                    return
+                let atyp = hdr[3]
+                let readPortAndStart: (Int) -> Void = { remaining in
+                    ctrl.receive(minimumIncompleteLength: remaining, maximumLength: remaining) { body, _, _, berr in
+                        guard berr == nil, let body, body.count == remaining else {
+                            self.close(with: berr)
+                            return
+                        }
+                        let bodyBytes = Array(body)
+                        let portHi = UInt16(bodyBytes[bodyBytes.count - 2])
+                        let portLo = UInt16(bodyBytes[bodyBytes.count - 1])
+                        let relayPort = (portHi << 8) | portLo
+                        guard let nwRelayPort = Network.NWEndpoint.Port(rawValue: relayPort) else {
+                            self.close(with: nil)
+                            return
+                        }
+                        self.startSocks5UDPRelay(port: nwRelayPort)
+                        self.monitorSocks5Control(ctrl: ctrl)
+                    }
                 }
-                self.startSocks5UDPRelay(port: nwRelayPort)
-                self.monitorSocks5Control(ctrl: ctrl)
+                switch atyp {
+                case 0x01:
+                    readPortAndStart(4 + 2)
+                case 0x04:
+                    readPortAndStart(16 + 2)
+                case 0x03:
+                    ctrl.receive(minimumIncompleteLength: 1, maximumLength: 1) { lenData, _, _, lerr in
+                        guard lerr == nil, let lenData, lenData.count == 1 else {
+                            self.close(with: lerr)
+                            return
+                        }
+                        readPortAndStart(Int(lenData[0]) + 2)
+                    }
+                default:
+                    self.close(with: nil)
+                }
             }
         })
     }
@@ -400,9 +489,15 @@ final class UDPFlowSession {
             self.lock.lock()
             let closed = self.isClosed
             self.lock.unlock()
-            if closed || err != nil { return }
+            if closed { return }
+            if let err {
+                self.close(with: err)
+                return
+            }
 
             if let data, let (host, port, payload) = Self.parseSocks5UDPPacket(data) {
+                self.touchActivity()
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(payload.count))
                 let ep = NetworkExtension.NWHostEndpoint(hostname: host, port: "\(port)")
                 self.flow.writeDatagrams([payload], sentBy: [ep]) { _ in }
             }
@@ -418,26 +513,6 @@ final class UDPFlowSession {
             return nil
         }
         return (hostEp.hostname, port)
-    }
-
-    private static func parseSocks5ReplyPort(_ data: Data) -> UInt16? {
-        let bytes = Array(data)
-        guard bytes.count >= 4 else { return nil }
-        let atyp = bytes[3]
-        let portOffset: Int
-        switch atyp {
-        case 0x01:
-            portOffset = 4 + 4
-        case 0x03:
-            guard bytes.count >= 5 else { return nil }
-            portOffset = 5 + Int(bytes[4])
-        case 0x04:
-            portOffset = 4 + 16
-        default:
-            return nil
-        }
-        guard bytes.count >= portOffset + 2 else { return nil }
-        return (UInt16(bytes[portOffset]) << 8) | UInt16(bytes[portOffset + 1])
     }
 
     private static func buildSocks5UDPPacket(host: String, port: UInt16, payload: Data) -> Data? {

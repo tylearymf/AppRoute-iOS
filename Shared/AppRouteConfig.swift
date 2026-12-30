@@ -71,6 +71,7 @@ public enum AppRouteConstants {
 
     public static let configFileName = "approute_config.json"
     public static let logFileName = "approute_logs.json"
+    public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
     public static let directNodeId = "DIRECT"
 }
@@ -107,6 +108,7 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
     public var username: String
     public var password: String
     public var outboundJSON: String?
+    public var subscriptionSourceId: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -116,7 +118,8 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
         port: UInt16,
         username: String = "",
         password: String = "",
-        outboundJSON: String? = nil
+        outboundJSON: String? = nil,
+        subscriptionSourceId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -126,6 +129,7 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
         self.username = username
         self.password = password
         self.outboundJSON = outboundJSON
+        self.subscriptionSourceId = subscriptionSourceId
     }
 
     public func resolvedSingBoxOutboundDict() -> [String: Any] {
@@ -199,13 +203,136 @@ public struct AppSplitRule: Codable, Identifiable, Hashable {
     }
 }
 
+public struct SubscriptionUserInfo: Codable, Hashable {
+    public var upload: Int64
+    public var download: Int64
+    public var total: Int64
+    public var expire: Int64?
+
+    public init(upload: Int64, download: Int64, total: Int64, expire: Int64? = nil) {
+        self.upload = upload
+        self.download = download
+        self.total = total
+        self.expire = expire
+    }
+
+    public var used: Int64 { upload + download }
+    public var remaining: Int64 { max(0, total - used) }
+    public var usedFraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(used) / Double(total)))
+    }
+
+    public var expireDate: Date? {
+        guard let expire, expire > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(expire))
+    }
+
+    public init?(header raw: String) {
+        var values: [String: Int64] = [:]
+        let normalized = raw.replacingOccurrences(of: ";", with: ",")
+        for part in normalized.split(separator: ",") {
+            let pair = part.split(separator: "=", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            if pair.count == 2, let value = Int64(pair[1]) {
+                values[pair[0].lowercased()] = value
+            }
+        }
+        guard let upload = values["upload"], let download = values["download"] else { return nil }
+        self.init(upload: upload, download: download, total: values["total"] ?? 0, expire: values["expire"])
+    }
+}
+
+public struct SubscriptionSource: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var url: String
+    public var autoUpdate: Bool
+    public var userInfo: SubscriptionUserInfo?
+    public var lastUpdatedAt: Date?
+    public var lastNodeCount: Int
+    public var lastFilteredCount: Int
+    public var lastDuplicateCount: Int
+    public var lastError: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        url: String,
+        autoUpdate: Bool = true,
+        userInfo: SubscriptionUserInfo? = nil,
+        lastUpdatedAt: Date? = nil,
+        lastNodeCount: Int = 0,
+        lastFilteredCount: Int = 0,
+        lastDuplicateCount: Int = 0,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.autoUpdate = autoUpdate
+        self.userInfo = userInfo
+        self.lastUpdatedAt = lastUpdatedAt
+        self.lastNodeCount = lastNodeCount
+        self.lastFilteredCount = lastFilteredCount
+        self.lastDuplicateCount = lastDuplicateCount
+        self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, url, autoUpdate, userInfo, lastUpdatedAt, lastNodeCount
+        case lastFilteredCount, lastDuplicateCount, lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "订阅来源"
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
+        userInfo = try c.decodeIfPresent(SubscriptionUserInfo.self, forKey: .userInfo)
+        lastUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdatedAt)
+        lastNodeCount = try c.decodeIfPresent(Int.self, forKey: .lastNodeCount) ?? 0
+        lastFilteredCount = try c.decodeIfPresent(Int.self, forKey: .lastFilteredCount) ?? 0
+        lastDuplicateCount = try c.decodeIfPresent(Int.self, forKey: .lastDuplicateCount) ?? 0
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+}
+
+public struct SubscriptionImportResult {
+    public var nodes: [ProxyNode]
+    public var sourceURL: String?
+    public var sourceName: String
+    public var replaceExisting: Bool
+    public var userInfo: SubscriptionUserInfo?
+    public var rawCount: Int
+    public var filteredInfoCount: Int
+    public var duplicateCount: Int
+
+    public init(
+        nodes: [ProxyNode], sourceURL: String?, sourceName: String, replaceExisting: Bool,
+        userInfo: SubscriptionUserInfo?, rawCount: Int, filteredInfoCount: Int, duplicateCount: Int
+    ) {
+        self.nodes = nodes
+        self.sourceURL = sourceURL
+        self.sourceName = sourceName
+        self.replaceExisting = replaceExisting
+        self.userInfo = userInfo
+        self.rawCount = rawCount
+        self.filteredInfoCount = filteredInfoCount
+        self.duplicateCount = duplicateCount
+    }
+}
+
 public struct AppRouteConfig: Codable {
+    public var isEnabled: Bool
     public var nodes: [ProxyNode]
     public var rules: [AppSplitRule]
     public var defaultNodeId: String
     public var defaultRouteMode: RouteMode
     public var rejectQUIC443: Bool
     public var subscriptionURL: String?
+    public var subscriptionSources: [SubscriptionSource]
+    public var subscriptionAutoUpdate: Bool
     public var ruleProfileName: String
     public var ruleSourceURL: String?
     public var ruleUpdatedAt: Date?
@@ -215,12 +342,15 @@ public struct AppRouteConfig: Codable {
     public var ruleHasGeoIPCN: Bool
 
     private enum CodingKeys: String, CodingKey {
+        case isEnabled
         case nodes
         case rules
         case defaultNodeId
         case defaultRouteMode
         case rejectQUIC443
         case subscriptionURL
+        case subscriptionSources
+        case subscriptionAutoUpdate
         case ruleProfileName
         case ruleSourceURL
         case ruleUpdatedAt
@@ -231,12 +361,15 @@ public struct AppRouteConfig: Codable {
     }
 
     public init(
+        isEnabled: Bool = false,
         nodes: [ProxyNode],
         rules: [AppSplitRule],
         defaultNodeId: String = AppRouteConstants.directNodeId,
         defaultRouteMode: RouteMode = .direct,
         rejectQUIC443: Bool = true,
         subscriptionURL: String? = "",
+        subscriptionSources: [SubscriptionSource] = [],
+        subscriptionAutoUpdate: Bool = true,
         ruleProfileName: String = "内置白名单 (sr_top500_whitelist)",
         ruleSourceURL: String? = nil,
         ruleUpdatedAt: Date? = nil,
@@ -245,12 +378,15 @@ public struct AppRouteConfig: Codable {
         ruleRejectCount: Int = 0,
         ruleHasGeoIPCN: Bool = true
     ) {
+        self.isEnabled = isEnabled
         self.nodes = nodes
         self.rules = rules
         self.defaultNodeId = defaultNodeId
         self.defaultRouteMode = defaultRouteMode
         self.rejectQUIC443 = rejectQUIC443
         self.subscriptionURL = subscriptionURL
+        self.subscriptionSources = subscriptionSources
+        self.subscriptionAutoUpdate = subscriptionAutoUpdate
         self.ruleProfileName = ruleProfileName
         self.ruleSourceURL = ruleSourceURL
         self.ruleUpdatedAt = ruleUpdatedAt
@@ -262,6 +398,7 @@ public struct AppRouteConfig: Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
         self.nodes = try c.decodeIfPresent([ProxyNode].self, forKey: .nodes) ?? []
         self.rules = try c.decodeIfPresent([AppSplitRule].self, forKey: .rules) ?? []
         let defId = try c.decodeIfPresent(String.self, forKey: .defaultNodeId) ?? AppRouteConstants.directNodeId
@@ -270,6 +407,8 @@ public struct AppRouteConfig: Codable {
             ?? (defId == AppRouteConstants.directNodeId ? .direct : .global)
         self.rejectQUIC443 = try c.decodeIfPresent(Bool.self, forKey: .rejectQUIC443) ?? true
         self.subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
+        self.subscriptionSources = try c.decodeIfPresent([SubscriptionSource].self, forKey: .subscriptionSources) ?? []
+        self.subscriptionAutoUpdate = try c.decodeIfPresent(Bool.self, forKey: .subscriptionAutoUpdate) ?? true
         self.ruleProfileName = try c.decodeIfPresent(String.self, forKey: .ruleProfileName) ?? "内置白名单 (sr_top500_whitelist)"
         self.ruleSourceURL = try c.decodeIfPresent(String.self, forKey: .ruleSourceURL)
         self.ruleUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .ruleUpdatedAt)
@@ -281,6 +420,7 @@ public struct AppRouteConfig: Codable {
 
     public static func defaultConfig() -> AppRouteConfig {
         AppRouteConfig(
+            isEnabled: false,
             nodes: [],
             rules: [
                 AppSplitRule(displayName: "Safari", bundleId: "com.apple.mobilesafari", targetNodeId: AppRouteConstants.directNodeId, routeMode: .direct, enabled: true),
@@ -349,6 +489,46 @@ public struct AppRouteConfig: Codable {
     }
 }
 
+public struct TrafficUsageRecord: Codable, Identifiable {
+    public var id: String
+    public var bundleId: String
+    public var routeID: String
+    public var routeName: String
+    public var uploadBytes: Int64
+    public var downloadBytes: Int64
+    public var updatedAt: Date
+
+    public init(bundleId: String, routeID: String, routeName: String, uploadBytes: Int64, downloadBytes: Int64, updatedAt: Date = Date()) {
+        self.id = "\(bundleId)|\(routeID)"
+        self.bundleId = bundleId
+        self.routeID = routeID
+        self.routeName = routeName
+        self.uploadBytes = uploadBytes
+        self.downloadBytes = downloadBytes
+        self.updatedAt = updatedAt
+    }
+
+    public var totalBytes: Int64 { uploadBytes + downloadBytes }
+}
+
+public struct TrafficUsageDelta {
+    public let bundleId: String
+    public let routeID: String
+    public var routeName: String
+    public var uploadBytes: Int64
+    public var downloadBytes: Int64
+
+    public init(bundleId: String, routeID: String, routeName: String, uploadBytes: Int64, downloadBytes: Int64) {
+        self.bundleId = bundleId
+        self.routeID = routeID
+        self.routeName = routeName
+        self.uploadBytes = uploadBytes
+        self.downloadBytes = downloadBytes
+    }
+
+    public var key: String { "\(bundleId)|\(routeID)" }
+}
+
 public struct FlowLogEntry: Codable, Identifiable {
     public var id: String
     public var timestamp: Date
@@ -370,6 +550,10 @@ public struct FlowLogEntry: Codable, Identifiable {
 public final class AppRouteStore {
     public static let shared = AppRouteStore()
     private let ioLock = NSLock()
+    private let logBufferLock = NSLock()
+    private let logFlushQueue = DispatchQueue(label: "approute.store.logflush", qos: .utility)
+    private var pendingLogs: [FlowLogEntry] = []
+    private var pendingFlushWork: DispatchWorkItem?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -383,6 +567,19 @@ public final class AppRouteStore {
 
     public func containerURL() -> URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppRouteConstants.appGroupId)
+    }
+
+    /// Lightweight accessibility check without rewriting user config files.
+    public func isAppGroupAccessible() -> Bool {
+        guard let dir = containerURL() else { return false }
+        return FileManager.default.isWritableFile(atPath: dir.path)
+    }
+
+    public func hasCompiledRulesFile() -> Bool {
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName) else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     public func loadConfig() -> AppRouteConfig {
@@ -425,10 +622,57 @@ public final class AppRouteStore {
     }
 
     public func appendLog(_ entry: FlowLogEntry, maxCount: Int = 80) {
+        logBufferLock.lock()
+        pendingLogs.append(entry)
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        let batch = pendingLogs
+        pendingLogs.removeAll(keepingCapacity: true)
+        logBufferLock.unlock()
+
+        writeLogBatch(batch, maxCount: maxCount)
+    }
+
+    /// Non-blocking log enqueue for high-frequency connection paths; flushes debounced on a background queue.
+    public func enqueueLog(_ entry: FlowLogEntry, maxCount: Int = 80) {
+        logBufferLock.lock()
+        pendingLogs.append(entry)
+        if pendingLogs.count > maxCount {
+            pendingLogs.removeFirst(pendingLogs.count - maxCount)
+        }
+        if pendingFlushWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushLogs(maxCount: maxCount)
+            }
+            pendingFlushWork = work
+            logFlushQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
+        }
+        logBufferLock.unlock()
+    }
+
+    public func flushLogs(maxCount: Int = 80) {
+        logBufferLock.lock()
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        guard !pendingLogs.isEmpty else {
+            logBufferLock.unlock()
+            return
+        }
+        let batch = pendingLogs
+        pendingLogs.removeAll(keepingCapacity: true)
+        logBufferLock.unlock()
+
+        writeLogBatch(batch, maxCount: maxCount)
+    }
+
+    private func writeLogBatch(_ batch: [FlowLogEntry], maxCount: Int) {
+        guard !batch.isEmpty else { return }
         ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
         var logs = loadLogsUnlocked()
-        logs.insert(entry, at: 0)
+        for entry in batch {
+            logs.insert(entry, at: 0)
+        }
         if logs.count > maxCount {
             logs = Array(logs.prefix(maxCount))
         }
@@ -438,8 +682,57 @@ public final class AppRouteStore {
     }
 
     public func clearLogs() {
+        logBufferLock.lock()
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        pendingLogs.removeAll()
+        logBufferLock.unlock()
+
         ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public func loadTrafficUsage() -> [TrafficUsageRecord] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName),
+              let data = try? Data(contentsOf: url),
+              let records = try? decoder.decode([TrafficUsageRecord].self, from: data) else {
+            return []
+        }
+        return records.sorted { $0.totalBytes > $1.totalBytes }
+    }
+
+    public func addTrafficDeltas(_ deltas: [TrafficUsageDelta]) {
+        guard !deltas.isEmpty else { return }
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
+        var records: [String: TrafficUsageRecord] = [:]
+        if let data = try? Data(contentsOf: url),
+           let existing = try? decoder.decode([TrafficUsageRecord].self, from: data) {
+            for item in existing { records[item.id] = item }
+        }
+        let now = Date()
+        for delta in deltas where delta.uploadBytes > 0 || delta.downloadBytes > 0 {
+            var item = records[delta.key] ?? TrafficUsageRecord(
+                bundleId: delta.bundleId, routeID: delta.routeID, routeName: delta.routeName,
+                uploadBytes: 0, downloadBytes: 0, updatedAt: now
+            )
+            item.uploadBytes += delta.uploadBytes
+            item.downloadBytes += delta.downloadBytes
+            item.routeName = delta.routeName
+            item.updatedAt = now
+            records[delta.key] = item
+        }
+        let sorted = records.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(300).map { $0 }
+        if let data = try? encoder.encode(sorted) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func clearTrafficUsage() {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
