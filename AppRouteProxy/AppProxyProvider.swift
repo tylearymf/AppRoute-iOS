@@ -13,7 +13,23 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     private let localSocksPort: UInt16 = 10808
     private let sessionSecret = UUID().uuidString
-    private var lastNodesSignature = ""
+    private var lastCoreSignature = ""
+
+    private struct ResolvedRoute {
+        let mode: RouteMode
+        let node: ProxyNode?
+
+        var socksUsername: String? {
+            guard let node, mode != .direct else { return nil }
+            return mode == .rule ? "rule:\(node.id)" : "global:\(node.id)"
+        }
+
+        var logLabel: String {
+            guard let node, mode != .direct else { return "DIRECT" }
+            let suffix = mode == .rule ? "规则" : "全局"
+            return "\(node.name) [\(suffix)]"
+        }
+    }
 
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
         reloadConfigAndCore(forceRestart: true)
@@ -63,11 +79,11 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
         let bundleId = flow.metaData.sourceAppSigningIdentifier
-        let resolvedNode = resolveNode(for: bundleId)
+        let resolved = resolveRoute(for: bundleId)
 
         if let tcpFlow = flow as? NEAppProxyTCPFlow {
             trackFlow(tcpFlow, bundleId: bundleId)
-            return handleTCPFlow(tcpFlow, bundleId: bundleId, node: resolvedNode)
+            return handleTCPFlow(tcpFlow, bundleId: bundleId, route: resolved)
         } else if let udpFlow = flow as? NEAppProxyUDPFlow {
             trackFlow(udpFlow, bundleId: bundleId)
             let shouldRejectQUIC: Bool = {
@@ -78,7 +94,8 @@ final class AppProxyProvider: NEAppProxyProvider {
             let session = UDPFlowSession(
                 flow: udpFlow,
                 bundleId: bundleId,
-                node: resolvedNode,
+                socksUsername: resolved.socksUsername,
+                routeLabel: resolved.logLabel,
                 rejectQUIC443: shouldRejectQUIC,
                 useSingBox: ApproutecoreIsRunning(),
                 localSocksPort: localSocksPort,
@@ -101,19 +118,25 @@ final class AppProxyProvider: NEAppProxyProvider {
     // MARK: - sing-box Core Lifecycle
     private func reloadConfigAndCore(forceRestart: Bool) {
         let fresh = AppRouteStore.shared.loadConfig()
-        let sig = (try? JSONEncoder().encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let compiledRules = AppRouteStore.shared.loadCompiledRulesJSON()
+        let nodesSig = (try? JSONEncoder().encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let sig = "\(nodesSig)|rules:\(compiledRules.count):\(compiledRules.hashValue)"
 
         lock.lock()
         config = fresh
-        let needRestart = forceRestart || sig != lastNodesSignature || !ApproutecoreIsRunning()
+        let needRestart = forceRestart || sig != lastCoreSignature || !ApproutecoreIsRunning()
         if needRestart {
-            lastNodesSignature = sig
+            lastCoreSignature = sig
         }
         lock.unlock()
 
-        if needRestart, let jsonStr = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
+        if needRestart, let baseJSON = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
+            var injectErr: NSError?
+            let injected = ApproutecoreInjectCompiledRulesIntoSingBox(baseJSON, compiledRules, &injectErr)
+            let finalJSON = (injectErr == nil && !injected.isEmpty) ? injected : baseJSON
+
             var err: NSError?
-            let ok = ApproutecoreStart(jsonStr, &err)
+            let ok = ApproutecoreStart(finalJSON, &err)
             if !ok {
                 AppRouteStore.shared.appendLog(
                     FlowLogEntry(
@@ -128,7 +151,7 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     // MARK: - TCP Forwarding
-    private func handleTCPFlow(_ flow: NEAppProxyTCPFlow, bundleId: String, node: ProxyNode?) -> Bool {
+    private func handleTCPFlow(_ flow: NEAppProxyTCPFlow, bundleId: String, route: ResolvedRoute) -> Bool {
         guard let (targetEndpoint, destLabel) = extractEndpoint(from: flow) else {
             return false
         }
@@ -136,20 +159,18 @@ final class AppProxyProvider: NEAppProxyProvider {
         let params = NWParameters.tcp
         let routeLabel: String
 
-        if let node {
+        if let node = route.node, let socksUser = route.socksUsername {
             if ApproutecoreIsRunning(), let socksPort = Network.NWEndpoint.Port(rawValue: localSocksPort) {
-                // Route through embedded sing-box core using auth_user == node.id
                 let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
                 var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
-                proxyConfig.applyCredential(username: node.id, password: sessionSecret)
+                proxyConfig.applyCredential(username: socksUser, password: sessionSecret)
 
                 let privacy = NWParameters.PrivacyContext(description: "AppRoute-\(bundleId)")
                 privacy.proxyConfigurations = [proxyConfig]
                 params.setPrivacyContext(privacy)
-                routeLabel = "\(node.name) [\(node.protocolType)]"
+                routeLabel = route.logLabel
             } else if let directPort = Network.NWEndpoint.Port(rawValue: node.port),
                       (node.protocolType.uppercased() == "SOCKS5" || node.protocolType.uppercased() == "HTTP") {
-                // Fallback direct SOCKS5/HTTP if sing-box isn't running
                 let proxyEndpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(node.host), port: directPort)
                 var proxyConfig = node.protocolType.uppercased() == "HTTP"
                     ? ProxyConfiguration(httpCONNECTProxy: proxyEndpoint)
@@ -253,16 +274,24 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     // MARK: - Flow Tracking
-    private func resolveNode(for bundleId: String) -> ProxyNode? {
+    private func resolveRoute(for bundleId: String) -> ResolvedRoute {
         lock.lock(); defer { lock.unlock() }
+        let mode: RouteMode
         let targetId: String
         if let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) {
+            mode = matched.routeMode
             targetId = matched.targetNodeId
         } else {
+            mode = config.defaultRouteMode
             targetId = config.defaultNodeId
         }
-        if targetId == AppRouteConstants.directNodeId { return nil }
-        return config.nodes.first(where: { $0.id == targetId })
+        if mode == .direct || targetId == AppRouteConstants.directNodeId {
+            return ResolvedRoute(mode: .direct, node: nil)
+        }
+        guard let node = config.nodes.first(where: { $0.id == targetId }) else {
+            return ResolvedRoute(mode: .direct, node: nil)
+        }
+        return ResolvedRoute(mode: mode, node: node)
     }
 
     private func trackFlow(_ flow: NEAppProxyFlow, bundleId: String) {

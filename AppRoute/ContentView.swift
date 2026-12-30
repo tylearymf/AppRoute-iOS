@@ -43,6 +43,7 @@ private enum ActiveSheet: String, Identifiable {
     case addRule
     case scanLocal
     case diagnostics
+    case ruleConfig
 
     var id: String { rawValue }
 }
@@ -163,6 +164,9 @@ struct ContentView: View {
                         config.nodes.append(node)
                         if setAsDefault {
                             config.defaultNodeId = node.id
+                            if config.defaultRouteMode == .direct {
+                                config.defaultRouteMode = .global
+                            }
                         }
                         persistAndNotify(changedBundleId: nil)
                         selectedTab = .nodes
@@ -170,6 +174,26 @@ struct ContentView: View {
                     }
                 case .diagnostics:
                     diagnosticsSheet
+                case .ruleConfig:
+                    RuleConfigSheet(
+                        currentProfileName: config.ruleProfileName,
+                        currentSourceURL: config.ruleSourceURL ?? "",
+                        currentDirectCount: config.ruleDirectCount,
+                        currentProxyCount: config.ruleProxyCount,
+                        currentRejectCount: config.ruleRejectCount,
+                        currentHasGeoIPCN: config.ruleHasGeoIPCN
+                    ) { name, sourceURL, compiledJSON, directCount, proxyCount, rejectCount, hasGeoIPCN in
+                        AppRouteStore.shared.saveCompiledRulesJSON(compiledJSON)
+                        config.ruleProfileName = name
+                        config.ruleSourceURL = sourceURL
+                        config.ruleUpdatedAt = Date()
+                        config.ruleDirectCount = directCount
+                        config.ruleProxyCount = proxyCount
+                        config.ruleRejectCount = rejectCount
+                        config.ruleHasGeoIPCN = hasGeoIPCN
+                        persistAndNotify(changedBundleId: nil)
+                        showToast("已更新分流规则：\(name)")
+                    }
                 }
             }
             .overlay(alignment: .bottom) {
@@ -358,8 +382,7 @@ struct ContentView: View {
                     icon: "arrow.triangle.2.circlepath",
                     iconColor: GlassTheme.accent
                 )
-                nodeMenu(selection: $config.defaultNodeId, showsProtocol: true)
-                    .onChange(of: config.defaultNodeId) { _, _ in persistAndNotify(changedBundleId: nil) }
+                defaultRouteControls
             }
 
             GlassCard {
@@ -507,14 +530,26 @@ struct ContentView: View {
 
             GlassCard {
                 GlassSectionHeader(
+                    "小火箭分流规则集",
+                    subtitle: ruleSummarySubtitle,
+                    icon: "doc.text.magnifyingglass",
+                    iconColor: GlassTheme.violet
+                ) {
+                    Button("管理") { activeSheet = .ruleConfig }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GlassTheme.accent)
+                }
+            }
+
+            GlassCard {
+                GlassSectionHeader(
                     "全局默认回退",
                     subtitle: "开关关闭或未配置规则时生效",
                     icon: "arrow.triangle.2.circlepath",
                     iconColor: GlassTheme.accent
                 )
-                nodeMenu(selection: $config.defaultNodeId, showsProtocol: true)
-                    .onChange(of: config.defaultNodeId) { _, _ in persistAndNotify(changedBundleId: nil) }
-                Text("切换节点后会自动断开该应用的存量连接，新策略秒级生效。")
+                defaultRouteControls
+                Text("切换模式或节点后会自动断开该应用的存量连接，新策略秒级生效。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -557,6 +592,21 @@ struct ContentView: View {
                 persistAndNotify(changedBundleId: item.bundleId)
             }
         )
+        let modeBinding = Binding<RouteMode>(
+            get: {
+                config.rules.first(where: { $0.id == item.id })?.routeMode ?? item.routeMode
+            },
+            set: { newMode in
+                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
+                config.rules[idx].routeMode = newMode
+                if newMode == .direct {
+                    config.rules[idx].targetNodeId = AppRouteConstants.directNodeId
+                } else if config.rules[idx].targetNodeId == AppRouteConstants.directNodeId, let first = config.nodes.first {
+                    config.rules[idx].targetNodeId = first.id
+                }
+                persistAndNotify(changedBundleId: item.bundleId)
+            }
+        )
         let targetNodeBinding = Binding<String>(
             get: {
                 config.rules.first(where: { $0.id == item.id })?.targetNodeId ?? item.targetNodeId
@@ -564,12 +614,17 @@ struct ContentView: View {
             set: { newValue in
                 guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
                 config.rules[idx].targetNodeId = newValue
+                if newValue == AppRouteConstants.directNodeId {
+                    config.rules[idx].routeMode = .direct
+                } else if config.rules[idx].routeMode == .direct {
+                    config.rules[idx].routeMode = .rule
+                }
                 persistAndNotify(changedBundleId: item.bundleId)
             }
         )
 
         return GlassCard {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     appBadgeIcon(for: item.bundleId)
                     VStack(alignment: .leading, spacing: 3) {
@@ -586,16 +641,34 @@ struct ContentView: View {
                         .tint(GlassTheme.accent)
                 }
 
+                GlassSegmentedControl(
+                    options: [
+                        .init(value: RouteMode.direct, title: "直连"),
+                        .init(value: RouteMode.rule, title: "规则分流"),
+                        .init(value: RouteMode.global, title: "全部代理")
+                    ],
+                    selection: modeBinding,
+                    tint: GlassTheme.accent
+                )
+                .disabled(!item.enabled)
+                .opacity(item.enabled ? 1 : 0.45)
+
                 Divider().overlay(Color.primary.opacity(0.08))
 
                 HStack(spacing: 10) {
-                    Text("出站节点")
+                    Text(item.routeMode == .rule ? "代理节点" : "出站节点")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    nodeMenu(selection: targetNodeBinding, showsProtocol: false, compact: true)
-                        .disabled(!item.enabled)
-                        .opacity(item.enabled ? 1 : 0.45)
+                    if item.routeMode == .direct {
+                        Text("直连 (DIRECT)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        nodeMenu(selection: targetNodeBinding, showsProtocol: false, compact: true)
+                            .disabled(!item.enabled)
+                            .opacity(item.enabled ? 1 : 0.45)
+                    }
                     Button(role: .destructive) { deleteRule(item) } label: {
                         Image(systemName: "trash")
                             .font(.caption.weight(.semibold))
@@ -610,6 +683,55 @@ struct ContentView: View {
         }
     }
 
+    private var defaultRouteControls: some View {
+        let modeBinding = Binding<RouteMode>(
+            get: { config.defaultRouteMode },
+            set: { newMode in
+                config.defaultRouteMode = newMode
+                if newMode == .direct {
+                    config.defaultNodeId = AppRouteConstants.directNodeId
+                } else if config.defaultNodeId == AppRouteConstants.directNodeId, let first = config.nodes.first {
+                    config.defaultNodeId = first.id
+                }
+                persistAndNotify(changedBundleId: nil)
+            }
+        )
+        let nodeBinding = Binding<String>(
+            get: { config.defaultNodeId },
+            set: { newValue in
+                config.defaultNodeId = newValue
+                if newValue == AppRouteConstants.directNodeId {
+                    config.defaultRouteMode = .direct
+                } else if config.defaultRouteMode == .direct {
+                    config.defaultRouteMode = .global
+                }
+                persistAndNotify(changedBundleId: nil)
+            }
+        )
+        return VStack(alignment: .leading, spacing: 10) {
+            GlassSegmentedControl(
+                options: [
+                    .init(value: RouteMode.direct, title: "直连"),
+                    .init(value: RouteMode.rule, title: "规则分流"),
+                    .init(value: RouteMode.global, title: "全部代理")
+                ],
+                selection: modeBinding,
+                tint: GlassTheme.accent
+            )
+            if config.defaultRouteMode != .direct {
+                nodeMenu(selection: nodeBinding, showsProtocol: true)
+            }
+        }
+    }
+
+    private var ruleSummarySubtitle: String {
+        let total = config.ruleDirectCount + config.ruleProxyCount + config.ruleRejectCount
+        if total > 0 {
+            return "\(config.ruleProfileName) · 直连 \(config.ruleDirectCount) / 代理 \(config.ruleProxyCount) / 拦截 \(config.ruleRejectCount)"
+        }
+        return "\(config.ruleProfileName) · 点击管理或导入 .conf"
+    }
+
     private func compactRuleRow(_ rule: AppSplitRule) -> some View {
         HStack(spacing: 11) {
             appBadgeIcon(for: rule.bundleId, size: 38)
@@ -617,7 +739,7 @@ struct ContentView: View {
                 Text(rule.displayName)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
-                Text(nodeDisplayName(for: rule.targetNodeId))
+                Text(ruleRouteSummary(rule))
                     .font(.caption2)
                     .foregroundStyle(rule.enabled ? GlassTheme.accent : Color.secondary)
                     .lineLimit(1)
@@ -632,6 +754,14 @@ struct ContentView: View {
         }
         .padding(10)
         .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func ruleRouteSummary(_ rule: AppSplitRule) -> String {
+        if rule.routeMode == .direct || rule.targetNodeId == AppRouteConstants.directNodeId {
+            return "直连 (DIRECT)"
+        }
+        let prefix = rule.routeMode == .rule ? "规则" : "全局"
+        return "\(prefix) · \(shortNodeDisplayName(for: rule.targetNodeId))"
     }
 
     // MARK: - Nodes
@@ -1128,7 +1258,33 @@ struct ContentView: View {
     private func refreshAll() {
         config = AppRouteStore.shared.loadConfig()
         logs = AppRouteStore.shared.loadLogs()
+        ensureDefaultRulesInitialized()
         runSelfCheck()
+    }
+
+    private func ensureDefaultRulesInitialized() {
+        let total = config.ruleDirectCount + config.ruleProxyCount + config.ruleRejectCount
+        guard total == 0 else { return }
+        DispatchQueue.global(qos: .utility).async {
+            var err: NSError?
+            let compiled = ApproutecoreParseShadowrocketConf("", false, &err)
+            guard err == nil,
+                  let data = compiled.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let stats = obj["stats"] as? [String: Any] else { return }
+            let direct = stats["directCount"] as? Int ?? 0
+            let proxy = stats["proxyCount"] as? Int ?? 0
+            let reject = stats["rejectCount"] as? Int ?? 0
+            let geoCN = stats["hasGeoIPCN"] as? Bool ?? true
+            AppRouteStore.shared.saveCompiledRulesJSON(compiled)
+            DispatchQueue.main.async {
+                config.ruleDirectCount = direct
+                config.ruleProxyCount = proxy
+                config.ruleRejectCount = reject
+                config.ruleHasGeoIPCN = geoCN
+                AppRouteStore.shared.saveConfig(config)
+            }
+        }
     }
 
     private func deleteRule(_ rule: AppSplitRule) {
@@ -1148,17 +1304,22 @@ struct ContentView: View {
         let validIds = Set(config.nodes.map(\.id))
         if config.defaultNodeId != AppRouteConstants.directNodeId && !validIds.contains(config.defaultNodeId) {
             config.defaultNodeId = AppRouteConstants.directNodeId
+            config.defaultRouteMode = .direct
         }
         for i in config.rules.indices {
             let tid = config.rules[i].targetNodeId
             if tid != AppRouteConstants.directNodeId && !validIds.contains(tid) {
                 config.rules[i].targetNodeId = AppRouteConstants.directNodeId
+                config.rules[i].routeMode = .direct
             }
         }
     }
 
     private func setDefaultNode(_ node: ProxyNode) {
         config.defaultNodeId = node.id
+        if config.defaultRouteMode == .direct {
+            config.defaultRouteMode = .global
+        }
         persistAndNotify(changedBundleId: nil)
         showToast("默认回退已设为 \(node.name)")
     }

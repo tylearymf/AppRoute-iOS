@@ -597,6 +597,7 @@ struct AddRuleSheet: View {
     let nodes: [ProxyNode]
     @State private var displayName = ""
     @State private var bundleId = ""
+    @State private var selectedMode: RouteMode = .rule
     @State private var selectedNodeId = AppRouteConstants.directNodeId
     @State private var searchText = ""
     let onAdd: (AppSplitRule) -> Void
@@ -665,8 +666,30 @@ struct AddRuleSheet: View {
                                 .glassField()
 
                             VStack(alignment: .leading, spacing: 7) {
-                                fieldLabel("目标出站节点")
-                                targetNodeMenu
+                                fieldLabel("分流模式")
+                                GlassSegmentedControl(
+                                    options: [
+                                        .init(value: RouteMode.direct, title: "直连", icon: "network"),
+                                        .init(value: RouteMode.rule, title: "规则分流", icon: "list.bullet.rectangle"),
+                                        .init(value: RouteMode.global, title: "全部代理", icon: "bolt.shield")
+                                    ],
+                                    selection: $selectedMode,
+                                    tint: GlassTheme.accent
+                                )
+                                .onChange(of: selectedMode) { _, newMode in
+                                    if newMode == .direct {
+                                        selectedNodeId = AppRouteConstants.directNodeId
+                                    } else if selectedNodeId == AppRouteConstants.directNodeId, let first = nodes.first {
+                                        selectedNodeId = first.id
+                                    }
+                                }
+                            }
+
+                            if selectedMode != .direct {
+                                VStack(alignment: .leading, spacing: 7) {
+                                    fieldLabel(selectedMode == .rule ? "命中代理规则时的出站节点" : "全部流量出站节点")
+                                    targetNodeMenu
+                                }
                             }
                         }
                     }
@@ -728,6 +751,14 @@ struct AddRuleSheet: View {
                 }
             }
             .glassSheetNavigation("添加应用规则") { dismiss() }
+            .onAppear {
+                if let first = nodes.first {
+                    selectedNodeId = first.id
+                } else {
+                    selectedMode = .direct
+                    selectedNodeId = AppRouteConstants.directNodeId
+                }
+            }
         }
     }
 
@@ -810,7 +841,9 @@ struct AddRuleSheet: View {
         guard !trimmedBundle.isEmpty else { return }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedName.isEmpty ? trimmedBundle : trimmedName
-        onAdd(AppSplitRule(displayName: title, bundleId: trimmedBundle, targetNodeId: selectedNodeId, enabled: true))
+        let finalNodeId = selectedMode == .direct ? AppRouteConstants.directNodeId : selectedNodeId
+        let finalMode: RouteMode = finalNodeId == AppRouteConstants.directNodeId ? .direct : selectedMode
+        onAdd(AppSplitRule(displayName: title, bundleId: trimmedBundle, targetNodeId: finalNodeId, routeMode: finalMode, enabled: true))
         dismiss()
     }
 

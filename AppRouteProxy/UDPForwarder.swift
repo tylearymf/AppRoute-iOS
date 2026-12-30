@@ -9,7 +9,8 @@ import Network
 final class UDPFlowSession {
     private let flow: NEAppProxyUDPFlow
     private let bundleId: String
-    private let node: ProxyNode?
+    private let socksUsername: String?
+    private let routeLabel: String
     private let rejectQUIC443: Bool
     private let useSingBox: Bool
     private let localSocksPort: UInt16
@@ -36,7 +37,8 @@ final class UDPFlowSession {
     init(
         flow: NEAppProxyUDPFlow,
         bundleId: String,
-        node: ProxyNode?,
+        socksUsername: String?,
+        routeLabel: String,
         rejectQUIC443: Bool,
         useSingBox: Bool,
         localSocksPort: UInt16,
@@ -46,7 +48,8 @@ final class UDPFlowSession {
     ) {
         self.flow = flow
         self.bundleId = bundleId
-        self.node = node
+        self.socksUsername = socksUsername
+        self.routeLabel = routeLabel
         self.rejectQUIC443 = rejectQUIC443
         self.useSingBox = useSingBox
         self.localSocksPort = localSocksPort
@@ -148,19 +151,14 @@ final class UDPFlowSession {
         lock.unlock()
 
         if shouldLog {
-            let routeLabel: String
-            if let node, useSingBox {
-                routeLabel = "\(node.name) [\(node.protocolType)]"
-            } else {
-                routeLabel = "DIRECT"
-            }
+            let label = (socksUsername != nil && useSingBox) ? routeLabel : "DIRECT"
             AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: routeLabel, status: "UDP")
+                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
             )
         }
 
-        if let node, useSingBox {
-            sendViaSocks5UDP(node: node, host: host, port: port, payload: data)
+        if let socksUser = socksUsername, useSingBox {
+            sendViaSocks5UDP(username: socksUser, host: host, port: port, payload: data)
         } else {
             sendDirectUDP(host: host, port: port, payload: data)
         }
@@ -232,7 +230,7 @@ final class UDPFlowSession {
 
     // MARK: - SOCKS5 UDP Associate via Embedded sing-box
 
-    private func sendViaSocks5UDP(node: ProxyNode, host: String, port: UInt16, payload: Data) {
+    private func sendViaSocks5UDP(username: String, host: String, port: UInt16, payload: Data) {
         lock.lock()
         if isClosed {
             lock.unlock()
@@ -255,7 +253,7 @@ final class UDPFlowSession {
         lock.unlock()
 
         if needStart {
-            establishSocks5UDPAssociate(username: node.id, password: sessionSecret)
+            establishSocks5UDPAssociate(username: username, password: sessionSecret)
         }
     }
 

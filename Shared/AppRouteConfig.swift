@@ -71,7 +71,24 @@ public enum AppRouteConstants {
 
     public static let configFileName = "approute_config.json"
     public static let logFileName = "approute_logs.json"
+    public static let compiledRulesFileName = "approute_rules.json"
     public static let directNodeId = "DIRECT"
+}
+
+public enum RouteMode: String, Codable, CaseIterable, Identifiable {
+    case direct = "DIRECT"
+    case global = "GLOBAL"
+    case rule = "RULE"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .direct: return "直连"
+        case .global: return "全部代理"
+        case .rule: return "规则分流"
+        }
+    }
 }
 
 public enum ProxyProtocolType: String, Codable, CaseIterable, Identifiable {
@@ -141,13 +158,44 @@ public struct AppSplitRule: Codable, Identifiable, Hashable {
     public var displayName: String
     public var bundleId: String
     public var targetNodeId: String // ProxyNode.id or AppRouteConstants.directNodeId
+    public var routeMode: RouteMode
     public var enabled: Bool
 
-    public init(displayName: String, bundleId: String, targetNodeId: String = AppRouteConstants.directNodeId, enabled: Bool = true) {
+    private enum CodingKeys: String, CodingKey {
+        case displayName
+        case bundleId
+        case targetNodeId
+        case routeMode
+        case enabled
+    }
+
+    public init(
+        displayName: String,
+        bundleId: String,
+        targetNodeId: String = AppRouteConstants.directNodeId,
+        routeMode: RouteMode? = nil,
+        enabled: Bool = true
+    ) {
         self.displayName = displayName
         self.bundleId = bundleId
         self.targetNodeId = targetNodeId
+        if let routeMode {
+            self.routeMode = routeMode
+        } else {
+            self.routeMode = (targetNodeId == AppRouteConstants.directNodeId) ? .direct : .global
+        }
         self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.bundleId = try c.decode(String.self, forKey: .bundleId)
+        let tid = try c.decodeIfPresent(String.self, forKey: .targetNodeId) ?? AppRouteConstants.directNodeId
+        self.targetNodeId = tid
+        self.routeMode = try c.decodeIfPresent(RouteMode.self, forKey: .routeMode)
+            ?? (tid == AppRouteConstants.directNodeId ? .direct : .global)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 }
 
@@ -155,73 +203,119 @@ public struct AppRouteConfig: Codable {
     public var nodes: [ProxyNode]
     public var rules: [AppSplitRule]
     public var defaultNodeId: String
+    public var defaultRouteMode: RouteMode
     public var rejectQUIC443: Bool
     public var subscriptionURL: String?
+    public var ruleProfileName: String
+    public var ruleSourceURL: String?
+    public var ruleUpdatedAt: Date?
+    public var ruleDirectCount: Int
+    public var ruleProxyCount: Int
+    public var ruleRejectCount: Int
+    public var ruleHasGeoIPCN: Bool
 
     private enum CodingKeys: String, CodingKey {
         case nodes
         case rules
         case defaultNodeId
+        case defaultRouteMode
         case rejectQUIC443
         case subscriptionURL
+        case ruleProfileName
+        case ruleSourceURL
+        case ruleUpdatedAt
+        case ruleDirectCount
+        case ruleProxyCount
+        case ruleRejectCount
+        case ruleHasGeoIPCN
     }
 
     public init(
         nodes: [ProxyNode],
         rules: [AppSplitRule],
         defaultNodeId: String = AppRouteConstants.directNodeId,
+        defaultRouteMode: RouteMode = .direct,
         rejectQUIC443: Bool = true,
-        subscriptionURL: String? = ""
+        subscriptionURL: String? = "",
+        ruleProfileName: String = "内置白名单 (sr_top500_whitelist)",
+        ruleSourceURL: String? = nil,
+        ruleUpdatedAt: Date? = nil,
+        ruleDirectCount: Int = 0,
+        ruleProxyCount: Int = 0,
+        ruleRejectCount: Int = 0,
+        ruleHasGeoIPCN: Bool = true
     ) {
         self.nodes = nodes
         self.rules = rules
         self.defaultNodeId = defaultNodeId
+        self.defaultRouteMode = defaultRouteMode
         self.rejectQUIC443 = rejectQUIC443
         self.subscriptionURL = subscriptionURL
+        self.ruleProfileName = ruleProfileName
+        self.ruleSourceURL = ruleSourceURL
+        self.ruleUpdatedAt = ruleUpdatedAt
+        self.ruleDirectCount = ruleDirectCount
+        self.ruleProxyCount = ruleProxyCount
+        self.ruleRejectCount = ruleRejectCount
+        self.ruleHasGeoIPCN = ruleHasGeoIPCN
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.nodes = try c.decodeIfPresent([ProxyNode].self, forKey: .nodes) ?? []
         self.rules = try c.decodeIfPresent([AppSplitRule].self, forKey: .rules) ?? []
-        self.defaultNodeId = try c.decodeIfPresent(String.self, forKey: .defaultNodeId) ?? AppRouteConstants.directNodeId
+        let defId = try c.decodeIfPresent(String.self, forKey: .defaultNodeId) ?? AppRouteConstants.directNodeId
+        self.defaultNodeId = defId
+        self.defaultRouteMode = try c.decodeIfPresent(RouteMode.self, forKey: .defaultRouteMode)
+            ?? (defId == AppRouteConstants.directNodeId ? .direct : .global)
         self.rejectQUIC443 = try c.decodeIfPresent(Bool.self, forKey: .rejectQUIC443) ?? true
         self.subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
+        self.ruleProfileName = try c.decodeIfPresent(String.self, forKey: .ruleProfileName) ?? "内置白名单 (sr_top500_whitelist)"
+        self.ruleSourceURL = try c.decodeIfPresent(String.self, forKey: .ruleSourceURL)
+        self.ruleUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .ruleUpdatedAt)
+        self.ruleDirectCount = try c.decodeIfPresent(Int.self, forKey: .ruleDirectCount) ?? 0
+        self.ruleProxyCount = try c.decodeIfPresent(Int.self, forKey: .ruleProxyCount) ?? 0
+        self.ruleRejectCount = try c.decodeIfPresent(Int.self, forKey: .ruleRejectCount) ?? 0
+        self.ruleHasGeoIPCN = try c.decodeIfPresent(Bool.self, forKey: .ruleHasGeoIPCN) ?? true
     }
 
     public static func defaultConfig() -> AppRouteConfig {
         AppRouteConfig(
             nodes: [],
             rules: [
-                AppSplitRule(displayName: "Safari", bundleId: "com.apple.mobilesafari", targetNodeId: AppRouteConstants.directNodeId, enabled: true),
-                AppSplitRule(displayName: "Chrome", bundleId: "com.google.chrome.ios", targetNodeId: AppRouteConstants.directNodeId, enabled: true),
-                AppSplitRule(displayName: "Edge", bundleId: "com.microsoft.msedge", targetNodeId: AppRouteConstants.directNodeId, enabled: true),
-                AppSplitRule(displayName: "Telegram", bundleId: "ph.telegra.Telegraph", targetNodeId: AppRouteConstants.directNodeId, enabled: false)
+                AppSplitRule(displayName: "Safari", bundleId: "com.apple.mobilesafari", targetNodeId: AppRouteConstants.directNodeId, routeMode: .direct, enabled: true),
+                AppSplitRule(displayName: "Chrome", bundleId: "com.google.chrome.ios", targetNodeId: AppRouteConstants.directNodeId, routeMode: .direct, enabled: true),
+                AppSplitRule(displayName: "Edge", bundleId: "com.microsoft.msedge", targetNodeId: AppRouteConstants.directNodeId, routeMode: .direct, enabled: true),
+                AppSplitRule(displayName: "Telegram", bundleId: "ph.telegra.Telegraph", targetNodeId: AppRouteConstants.directNodeId, routeMode: .direct, enabled: false)
             ],
             defaultNodeId: AppRouteConstants.directNodeId,
+            defaultRouteMode: .direct,
             rejectQUIC443: true,
             subscriptionURL: ""
         )
     }
 
-    /// Generates a minimal sing-box JSON config that maps SOCKS5 auth_user == node.id to outbound == node.id.
+    /// Generates a base sing-box JSON config with dual SOCKS5 auth users per node:
+    /// - "global:<node.id>" for full-proxy apps
+    /// - "rule:<node.id>" for Shadowrocket rule-based split apps
     public func buildSingBoxConfigJSON(listenPort: UInt16, secret: String) -> String? {
         var users: [[String: String]] = []
         var outbounds: [[String: Any]] = [
-            ["type": "direct", "tag": "direct"]
+            ["type": "direct", "tag": "direct"],
+            ["type": "block", "tag": "block"]
         ]
         var routeRules: [[String: Any]] = []
 
         for node in nodes {
-            users.append(["username": node.id, "password": secret])
+            users.append(["username": "global:\(node.id)", "password": secret])
+            users.append(["username": "rule:\(node.id)", "password": secret])
             outbounds.append(node.resolvedSingBoxOutboundDict())
             routeRules.append([
-                "auth_user": [node.id],
+                "auth_user": ["global:\(node.id)", "rule:\(node.id)"],
                 "outbound": node.id
             ])
         }
 
-        // Always include a dummy user if nodes is empty so sing-box socks inbound stays valid
         if users.isEmpty {
             users.append(["username": "__direct__", "password": secret])
         }
@@ -346,6 +440,37 @@ public final class AppRouteStore {
     public func clearLogs() {
         ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public func loadCompiledRulesJSON() -> String {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName),
+              let data = try? Data(contentsOf: url),
+              let str = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return str
+    }
+
+    @discardableResult
+    public func saveCompiledRulesJSON(_ json: String) -> Bool {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName),
+              let data = json.data(using: .utf8) else {
+            return false
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public func clearCompiledRules() {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 }
