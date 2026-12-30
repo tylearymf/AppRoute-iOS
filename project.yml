@@ -1,0 +1,76 @@
+name: AppRoute
+options:
+  bundleIdPrefix: com.approute
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    APPROUTE_MAIN_BUNDLE_ID: com.approute.ios
+    APPROUTE_PROXY_BUNDLE_ID: com.approute.ios.proxy
+    APPROUTE_APP_GROUP_ID: group.com.approute.ios
+
+targets:
+  AppRoute:
+    type: application
+    platform: iOS
+    sources:
+      - path: AppRoute
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.approute.ios
+        PRODUCT_NAME: AppRoute
+        INFOPLIST_FILE: AppRoute/Info.plist
+        CODE_SIGN_ENTITLEMENTS: AppRoute/AppRoute.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        OTHER_LDFLAGS: "-lresolv"
+    dependencies:
+      - framework: Core/AppRouteCore.xcframework
+        embed: false
+      - target: AppRouteProxy
+        embed: true
+        codeSign: false
+    entitlements:
+      path: AppRoute/AppRoute.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - app-proxy-provider
+        com.apple.security.application-groups:
+          - group.com.approute.ios
+
+  AppRouteProxy:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: AppRouteProxy
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.approute.ios.proxy
+        PRODUCT_NAME: AppRouteProxy
+        INFOPLIST_FILE: AppRouteProxy/Info.plist
+        CODE_SIGN_ENTITLEMENTS: AppRouteProxy/AppRouteProxy.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        OTHER_LDFLAGS: "-lresolv"
+    dependencies:
+      - framework: Core/AppRouteCore.xcframework
+        embed: false
+    entitlements:
+      path: AppRouteProxy/AppRouteProxy.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - app-proxy-provider
+        com.apple.security.application-groups:
+          - group.com.approute.ios

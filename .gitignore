@@ -1,0 +1,31 @@
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Build outputs
+build/
+dist/
+Payload/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+*.xcuserstate
+
+# Signing & local secrets
+*.mobileprovision
+*.p12
+*.cer
+*.pem
+*.key
+.env
+.env.*
+
+# Go / gomobile generated frameworks
+Core/AppRouteCore.xcframework/
+Core/go.sum

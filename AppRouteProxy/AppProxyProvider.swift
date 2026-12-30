@@ -1,0 +1,281 @@
+import Foundation
+import NetworkExtension
+import Network
+import AppRouteCore
+
+final class AppProxyProvider: NEAppProxyProvider {
+
+    private let lock = NSLock()
+    private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
+    private var activeFlows: [String: NSHashTable<NEAppProxyFlow>] = [:]
+    private let forwardQueue = DispatchQueue(label: "approute.proxy.forward", qos: .userInitiated, attributes: .concurrent)
+
+    private let localSocksPort: UInt16 = 10808
+    private let sessionSecret = UUID().uuidString
+    private var lastNodesSignature = ""
+
+    override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
+        reloadConfigAndCore(forceRestart: true)
+        let running = ApproutecoreIsRunning()
+        AppRouteStore.shared.appendLog(
+            FlowLogEntry(
+                bundleId: "SYSTEM",
+                destination: "127.0.0.1:\(localSocksPort)",
+                routedVia: running ? "SING-BOX" : "DIRECT-ONLY",
+                status: running ? "sing-box 核心已启动 (\(config.nodes.count) 节点)" : "核心未启动（仅直连可用）"
+            )
+        )
+        completionHandler(nil)
+    }
+
+    override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        closeAllFlows()
+        var stopErr: NSError?
+        ApproutecoreStop(&stopErr)
+        AppRouteStore.shared.appendLog(
+            FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STOP", status: "已停止 (reason=\(reason.rawValue))")
+        )
+        completionHandler()
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        reloadConfigAndCore(forceRestart: false)
+        let msg = String(data: messageData, encoding: .utf8) ?? ""
+        let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
+        if msg == "__ping__" {
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(coreState))")
+            )
+            completionHandler?(Data("pong (\(coreState), \(config.nodes.count)节点)".utf8))
+            return
+        }
+        if !msg.isEmpty {
+            let closed = closeFlows(for: msg)
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(bundleId: msg, destination: "-", routedVia: "RELOAD", status: "热更新并断开 \(closed) 条旧连接")
+            )
+            completionHandler?(Data("reloaded (\(coreState)), closed \(closed)".utf8))
+        } else {
+            completionHandler?(Data("reloaded (\(coreState))".utf8))
+        }
+    }
+
+    override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
+        let bundleId = flow.metaData.sourceAppSigningIdentifier
+        let resolvedNode = resolveNode(for: bundleId)
+
+        if let tcpFlow = flow as? NEAppProxyTCPFlow {
+            trackFlow(tcpFlow, bundleId: bundleId)
+            return handleTCPFlow(tcpFlow, bundleId: bundleId, node: resolvedNode)
+        } else if let udpFlow = flow as? NEAppProxyUDPFlow {
+            let shouldRejectQUIC: Bool = {
+                lock.lock(); defer { lock.unlock() }
+                return config.rejectQUIC443
+            }()
+            if shouldRejectQUIC {
+                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
+                udpFlow.closeReadWithError(err)
+                udpFlow.closeWriteWithError(err)
+                return true
+            }
+            return false
+        }
+        return false
+    }
+
+    // MARK: - sing-box Core Lifecycle
+    private func reloadConfigAndCore(forceRestart: Bool) {
+        let fresh = AppRouteStore.shared.loadConfig()
+        let sig = (try? JSONEncoder().encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+
+        lock.lock()
+        config = fresh
+        let needRestart = forceRestart || sig != lastNodesSignature || !ApproutecoreIsRunning()
+        if needRestart {
+            lastNodesSignature = sig
+        }
+        lock.unlock()
+
+        if needRestart, let jsonStr = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
+            var err: NSError?
+            let ok = ApproutecoreStart(jsonStr, &err)
+            if !ok {
+                AppRouteStore.shared.appendLog(
+                    FlowLogEntry(
+                        bundleId: "SYSTEM",
+                        destination: "-",
+                        routedVia: "ERROR",
+                        status: "sing-box 启动失败: \(err?.localizedDescription ?? "unknown")"
+                    )
+                )
+            }
+        }
+    }
+
+    // MARK: - TCP Forwarding
+    private func handleTCPFlow(_ flow: NEAppProxyTCPFlow, bundleId: String, node: ProxyNode?) -> Bool {
+        guard let (targetEndpoint, destLabel) = extractEndpoint(from: flow) else {
+            return false
+        }
+
+        let params = NWParameters.tcp
+        let routeLabel: String
+
+        if let node {
+            if ApproutecoreIsRunning(), let socksPort = Network.NWEndpoint.Port(rawValue: localSocksPort) {
+                // Route through embedded sing-box core using auth_user == node.id
+                let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
+                var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
+                proxyConfig.applyCredential(username: node.id, password: sessionSecret)
+
+                let privacy = NWParameters.PrivacyContext(description: "AppRoute-\(bundleId)")
+                privacy.proxyConfigurations = [proxyConfig]
+                params.setPrivacyContext(privacy)
+                routeLabel = "\(node.name) [\(node.protocolType)]"
+            } else if let directPort = Network.NWEndpoint.Port(rawValue: node.port),
+                      (node.protocolType.uppercased() == "SOCKS5" || node.protocolType.uppercased() == "HTTP") {
+                // Fallback direct SOCKS5/HTTP if sing-box isn't running
+                let proxyEndpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(node.host), port: directPort)
+                var proxyConfig = node.protocolType.uppercased() == "HTTP"
+                    ? ProxyConfiguration(httpCONNECTProxy: proxyEndpoint)
+                    : ProxyConfiguration(socksv5Proxy: proxyEndpoint)
+                if !node.username.isEmpty {
+                    proxyConfig.applyCredential(username: node.username, password: node.password)
+                }
+                let privacy = NWParameters.PrivacyContext(description: "AppRoute-Fallback-\(bundleId)")
+                privacy.proxyConfigurations = [proxyConfig]
+                params.setPrivacyContext(privacy)
+                routeLabel = node.name
+            } else {
+                routeLabel = "DIRECT (核心未就绪)"
+            }
+        } else {
+            routeLabel = "DIRECT"
+        }
+
+        AppRouteStore.shared.appendLog(
+            FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, status: "TCP")
+        )
+
+        let connection = NWConnection(to: targetEndpoint, using: params)
+        connection.stateUpdateHandler = { [weak self] (state: NWConnection.State) in
+            switch state {
+            case .ready:
+                flow.open(withLocalEndpoint: nil) { openErr in
+                    if let openErr {
+                        connection.cancel()
+                        flow.closeReadWithError(openErr)
+                        flow.closeWriteWithError(openErr)
+                        return
+                    }
+                    self?.pump(flow: flow, connection: connection)
+                }
+            case .failed(let err):
+                flow.closeReadWithError(err)
+                flow.closeWriteWithError(err)
+                connection.cancel()
+            default:
+                break
+            }
+        }
+        connection.start(queue: forwardQueue)
+        return true
+    }
+
+    private func pump(flow: NEAppProxyTCPFlow, connection: NWConnection) {
+        func readFromApp() {
+            flow.readData { data, err in
+                if let data, !data.isEmpty {
+                    connection.send(content: data, completion: .contentProcessed { sendErr in
+                        if sendErr == nil {
+                            readFromApp()
+                        } else {
+                            flow.closeReadWithError(sendErr)
+                            flow.closeWriteWithError(sendErr)
+                            connection.cancel()
+                        }
+                    })
+                } else {
+                    connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+                    flow.closeReadWithError(err)
+                }
+            }
+        }
+
+        func readFromRemote() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+                if let data, !data.isEmpty {
+                    flow.write(data) { writeErr in
+                        if writeErr == nil && !isComplete {
+                            readFromRemote()
+                        } else {
+                            flow.closeWriteWithError(writeErr)
+                            connection.cancel()
+                        }
+                    }
+                } else if isComplete || err != nil {
+                    flow.closeWriteWithError(err)
+                    connection.cancel()
+                }
+            }
+        }
+
+        readFromApp()
+        readFromRemote()
+    }
+
+    private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String)? {
+        if #available(iOS 18.0, *) {
+            let ep: Network.NWEndpoint = flow.remoteFlowEndpoint
+            return (ep, "\(ep)")
+        }
+        if let hostEp = flow.remoteEndpoint as? NWHostEndpoint,
+           let port = Network.NWEndpoint.Port(hostEp.port) {
+            let ep = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(hostEp.hostname), port: port)
+            return (ep, "\(hostEp.hostname):\(hostEp.port)")
+        }
+        return nil
+    }
+
+    // MARK: - Flow Tracking
+    private func resolveNode(for bundleId: String) -> ProxyNode? {
+        lock.lock(); defer { lock.unlock() }
+        guard let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }),
+              matched.targetNodeId != AppRouteConstants.directNodeId else {
+            return nil
+        }
+        return config.nodes.first(where: { $0.id == matched.targetNodeId })
+    }
+
+    private func trackFlow(_ flow: NEAppProxyFlow, bundleId: String) {
+        lock.lock(); defer { lock.unlock() }
+        let table = activeFlows[bundleId] ?? NSHashTable<NEAppProxyFlow>.weakObjects()
+        table.add(flow)
+        activeFlows[bundleId] = table
+    }
+
+    private func closeFlows(for bundleId: String) -> Int {
+        lock.lock()
+        let flows = activeFlows[bundleId]?.allObjects ?? []
+        activeFlows[bundleId] = nil
+        lock.unlock()
+        let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for f in flows {
+            f.closeReadWithError(err)
+            f.closeWriteWithError(err)
+        }
+        return flows.count
+    }
+
+    private func closeAllFlows() {
+        lock.lock()
+        let all = activeFlows.values.flatMap { $0.allObjects }
+        activeFlows.removeAll()
+        lock.unlock()
+        let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for f in all {
+            f.closeReadWithError(err)
+            f.closeWriteWithError(err)
+        }
+    }
+}

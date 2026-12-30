@@ -1,0 +1,6 @@
+{
+  "mainBundleId": "com.approute.ios",
+  "proxyBundleId": "com.approute.ios.proxy",
+  "appGroupId": "group.com.approute.ios",
+  "vpnUUID": "F1E2D3C4-AAAA-4BBB-8CCC-DDDDEEEEFFFF"
+}
