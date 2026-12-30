@@ -148,46 +148,87 @@ final class UDPFlowSession {
     // MARK: - Reading Datagrams from App
 
     private func readLoop() {
-        flow.readDatagrams { [weak self] datagrams, endpoints, err in
-            guard let self else { return }
-            if let err {
-                self.close(with: err)
-                return
-            }
-            guard let datagrams, let endpoints, !datagrams.isEmpty, datagrams.count == endpoints.count else {
-                self.close(with: nil)
-                return
-            }
-
-            var saw443 = false
-            var sawNon443 = false
-            for i in 0..<datagrams.count {
-                guard let (host, port) = Self.extractHostPort(from: endpoints[i]) else { continue }
-                if self.rejectQUIC443 && port == 443 {
-                    saw443 = true
-                    continue
-                }
-                sawNon443 = true
-                self.handleDatagram(host: host, port: port, data: datagrams[i])
-            }
-
-            if saw443 && !sawNon443 {
-                self.lock.lock()
-                let hasForwarded = self.forwardedAnyNon443
-                self.lock.unlock()
-                if !hasForwarded {
-                    let quicErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
-                    self.close(with: quicErr)
+        if #available(iOS 18.0, *) {
+            flow.readDatagrams { [weak self] (items: [(Data, Network.NWEndpoint)]?, err: Error?) in
+                guard let self else { return }
+                if let err {
+                    self.close(with: err)
                     return
                 }
+                guard let items, !items.isEmpty else {
+                    self.close(with: nil)
+                    return
+                }
+                let pairs: [(Data, String, UInt16)] = items.compactMap { data, ep in
+                    guard let (host, port) = Self.extractHostPort(from: ep) else { return nil }
+                    return (data, host, port)
+                }
+                self.processDatagramBatch(pairs)
             }
+        } else {
+            flow.readDatagrams { [weak self] (datagrams: [Data]?, endpoints, err: Error?) in
+                guard let self else { return }
+                if let err {
+                    self.close(with: err)
+                    return
+                }
+                guard let datagrams, let endpoints, !datagrams.isEmpty, datagrams.count == endpoints.count else {
+                    self.close(with: nil)
+                    return
+                }
+                var pairs: [(Data, String, UInt16)] = []
+                pairs.reserveCapacity(datagrams.count)
+                for i in 0..<datagrams.count {
+                    if let hostEp = endpoints[i] as? NWHostEndpoint,
+                       let port = UInt16(hostEp.port) {
+                        pairs.append((datagrams[i], hostEp.hostname, port))
+                    }
+                }
+                self.processDatagramBatch(pairs)
+            }
+        }
+    }
 
-            self.lock.lock()
-            let closed = self.isClosed
-            self.lock.unlock()
-            if !closed {
-                self.readLoop()
+    private func processDatagramBatch(_ pairs: [(Data, String, UInt16)]) {
+        var saw443 = false
+        var sawNon443 = false
+        for (data, host, port) in pairs {
+            if rejectQUIC443 && port == 443 {
+                saw443 = true
+                continue
             }
+            sawNon443 = true
+            handleDatagram(host: host, port: port, data: data)
+        }
+
+        if saw443 && !sawNon443 {
+            lock.lock()
+            let hasForwarded = forwardedAnyNon443
+            lock.unlock()
+            if !hasForwarded {
+                let quicErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
+                close(with: quicErr)
+                return
+            }
+        }
+
+        lock.lock()
+        let closed = isClosed
+        lock.unlock()
+        if !closed {
+            readLoop()
+        }
+    }
+
+    private func writeDatagramToApp(_ data: Data, host: String, port: UInt16) {
+        if #available(iOS 18.0, *) {
+            if let nwPort = Network.NWEndpoint.Port(rawValue: port) {
+                let ep = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(host), port: nwPort)
+                flow.writeDatagrams([(data, ep)]) { _ in }
+            }
+        } else {
+            let ep = NWHostEndpoint(hostname: host, port: "\(port)")
+            flow.writeDatagrams([data], sentBy: [ep]) { _ in }
         }
     }
 
@@ -278,8 +319,7 @@ final class UDPFlowSession {
             if let data, !data.isEmpty {
                 self.touchActivity()
                 TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
-                let ep = NetworkExtension.NWHostEndpoint(hostname: host, port: "\(port)")
-                self.flow.writeDatagrams([data], sentBy: [ep]) { _ in }
+                self.writeDatagramToApp(data, host: host, port: port)
             }
             self.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
         }
@@ -502,8 +542,7 @@ final class UDPFlowSession {
             if let data, let (host, port, payload) = Self.parseSocks5UDPPacket(data) {
                 self.touchActivity()
                 TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(payload.count))
-                let ep = NetworkExtension.NWHostEndpoint(hostname: host, port: "\(port)")
-                self.flow.writeDatagrams([payload], sentBy: [ep]) { _ in }
+                self.writeDatagramToApp(payload, host: host, port: port)
             }
             self.receiveSocks5UDPLoop(relay: relay)
         }
@@ -511,12 +550,22 @@ final class UDPFlowSession {
 
     // MARK: - SOCKS5 UDP Packet Framing & Endpoint Helpers
 
-    private static func extractHostPort(from endpoint: NetworkExtension.NWEndpoint) -> (String, UInt16)? {
-        guard let hostEp = endpoint as? NetworkExtension.NWHostEndpoint,
-              let port = UInt16(hostEp.port) else {
-            return nil
+    private static func extractHostPort(from endpoint: Network.NWEndpoint) -> (String, UInt16)? {
+        if case let .hostPort(host, port) = endpoint {
+            let hostStr: String
+            switch host {
+            case .name(let name, _):
+                hostStr = name
+            case .ipv4(let addr):
+                hostStr = "\(addr)"
+            case .ipv6(let addr):
+                hostStr = "\(addr)"
+            @unknown default:
+                hostStr = "\(host)"
+            }
+            return (hostStr, port.rawValue)
         }
-        return (hostEp.hostname, port)
+        return nil
     }
 
     private static func buildSocks5UDPPacket(host: String, port: UInt16, payload: Data) -> Data? {
