@@ -8,6 +8,7 @@ final class AppProxyProvider: NEAppProxyProvider {
     private let lock = NSLock()
     private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
     private var activeFlows: [String: NSHashTable<NEAppProxyFlow>] = [:]
+    private var activeUDPSessions: [ObjectIdentifier: UDPFlowSession] = [:]
     private let forwardQueue = DispatchQueue(label: "approute.proxy.forward", qos: .userInitiated, attributes: .concurrent)
 
     private let localSocksPort: UInt16 = 10808
@@ -68,17 +69,31 @@ final class AppProxyProvider: NEAppProxyProvider {
             trackFlow(tcpFlow, bundleId: bundleId)
             return handleTCPFlow(tcpFlow, bundleId: bundleId, node: resolvedNode)
         } else if let udpFlow = flow as? NEAppProxyUDPFlow {
+            trackFlow(udpFlow, bundleId: bundleId)
             let shouldRejectQUIC: Bool = {
                 lock.lock(); defer { lock.unlock() }
                 return config.rejectQUIC443
             }()
-            if shouldRejectQUIC {
-                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
-                udpFlow.closeReadWithError(err)
-                udpFlow.closeWriteWithError(err)
-                return true
+            let flowKey = ObjectIdentifier(udpFlow)
+            let session = UDPFlowSession(
+                flow: udpFlow,
+                bundleId: bundleId,
+                node: resolvedNode,
+                rejectQUIC443: shouldRejectQUIC,
+                useSingBox: ApproutecoreIsRunning(),
+                localSocksPort: localSocksPort,
+                sessionSecret: sessionSecret,
+                queue: forwardQueue
+            ) { [weak self] in
+                self?.lock.lock()
+                self?.activeUDPSessions.removeValue(forKey: flowKey)
+                self?.lock.unlock()
             }
-            return false
+            lock.lock()
+            activeUDPSessions[flowKey] = session
+            lock.unlock()
+            session.start()
+            return true
         }
         return false
     }
@@ -261,8 +276,12 @@ final class AppProxyProvider: NEAppProxyProvider {
         lock.lock()
         let flows = activeFlows[bundleId]?.allObjects ?? []
         activeFlows[bundleId] = nil
+        let udpToClose = flows.compactMap { activeUDPSessions.removeValue(forKey: ObjectIdentifier($0)) }
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for session in udpToClose {
+            session.close(with: err)
+        }
         for f in flows {
             f.closeReadWithError(err)
             f.closeWriteWithError(err)
@@ -274,8 +293,13 @@ final class AppProxyProvider: NEAppProxyProvider {
         lock.lock()
         let all = activeFlows.values.flatMap { $0.allObjects }
         activeFlows.removeAll()
+        let allUDP = Array(activeUDPSessions.values)
+        activeUDPSessions.removeAll()
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        for session in allUDP {
+            session.close(with: err)
+        }
         for f in all {
             f.closeReadWithError(err)
             f.closeWriteWithError(err)
