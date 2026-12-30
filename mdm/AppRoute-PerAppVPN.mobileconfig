@@ -26,9 +26,8 @@
             <string>VPN</string>
             <key>VPNSubType</key>
             <string>com.approute.ios</string>
-            <!-- 默认关闭按需自动拉起，由 AppRoute 主 App 内的总开关手动启停 -->
             <key>OnDemandMatchAppEnabled</key>
-            <false/>
+            <true/>
             <key>SafariDomains</key>
             <array>
                 <string>ip.sb</string>

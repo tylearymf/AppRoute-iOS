@@ -1694,11 +1694,15 @@ struct ContentView: View {
                         }
                     }
 
-                    if !manager.isEnabled {
+                    if !manager.isEnabled || !manager.isOnDemandEnabled {
                         manager.isEnabled = true
-                        manager.saveToPreferences { _ in
-                            DispatchQueue.main.async {
-                                startTunnel()
+                        manager.isOnDemandEnabled = true
+                        manager.saveToPreferences { saveErr in
+                            manager.loadFromPreferences { _ in
+                                DispatchQueue.main.async {
+                                    systemOnDemandEnabled = (saveErr == nil) ? true : manager.isOnDemandEnabled
+                                    startTunnel()
+                                }
                             }
                         }
                     } else {
@@ -1767,6 +1771,10 @@ struct ContentView: View {
             return
         }
         guard let manager = mdmManagers.first else { return }
+        if manager.connection.status == .connected {
+            notifyProvider(changedBundleId: "__master_on__", quiet: false)
+            return
+        }
         do {
             try manager.connection.startVPNTunnel()
             showToast("已请求唤醒扩展…")

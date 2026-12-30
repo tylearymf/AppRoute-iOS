@@ -168,7 +168,7 @@ open AppRoute.xcodeproj
 | **Provider Type**（提供者类型） | **`App Proxy`**（`app-proxy`） | ⚠️ 必须选 **App Proxy**（不要选 Packet Tunnel） |
 | **Server Name / IP Address**（服务器地址） | `127.0.0.1` | 占位地址，实际转发由内嵌 `sing-box` 接管 |
 | **Authentication Type / Account / Password** | 选 `Password`（若必填，任意填占位值如 `approute`） | 本扩展不依赖此字段鉴权 |
-| **Connect Automatically / On-Demand Match App** | **关闭（Disabled，推荐）** | 与 `.mobileconfig` 默认值一致，交由 App 内 **「AppRoute 总开关」** 手动启停，关闭总开关即可彻底释放流量、不与其他 VPN 抢占；若选择开启，关闭总开关时扩展会处于纯直连透传待机，切换其他 VPN 时需去系统「设置 → VPN → AppRoute」手动关闭一次按需连接 |
+| **Connect Automatically / On-Demand Match App** | **开启（Enabled）**（与 `.mobileconfig` 默认值一致） | 打开被关联的 App 时由 iOS 自动按需唤醒扩展；在 App 内开关 **「AppRoute 总开关」** 时会自动同步尝试启停系统按需连接。若 MDM 锁定了按需连接导致关闭总开关时无法修改，扩展会自动停核并切为纯直连透传，如需彻底放行流量（例如改用其他 VPN）可去系统「设置 → VPN → AppRoute」关闭一次按需连接 |
 | **Safari Domains**（可选，推荐用于首测） | `ip.sb`、`ifconfig.me`、`httpbin.org`、`api.ipify.org` | 仅对列出的域名在 Safari 中触发分流，便于首测验证 |
 | **Proxy**（系统代理） | **`None`**（关闭/留空） | 代理转发全部在 AppRoute 内部完成 |
 | **Custom Data**（自定义键值对） | 留空 | 节点和规则通过 App Group 共享 |
