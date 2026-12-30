@@ -275,6 +275,7 @@ public struct FlowLogEntry: Codable, Identifiable {
 
 public final class AppRouteStore {
     public static let shared = AppRouteStore()
+    private let ioLock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -291,6 +292,7 @@ public final class AppRouteStore {
     }
 
     public func loadConfig() -> AppRouteConfig {
+        ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.configFileName),
               let data = try? Data(contentsOf: url),
               let cfg = try? decoder.decode(AppRouteConfig.self, from: data) else {
@@ -301,6 +303,7 @@ public final class AppRouteStore {
 
     @discardableResult
     public func saveConfig(_ config: AppRouteConfig) -> Bool {
+        ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.configFileName),
               let data = try? encoder.encode(config) else {
             return false
@@ -314,6 +317,11 @@ public final class AppRouteStore {
     }
 
     public func loadLogs() -> [FlowLogEntry] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        return loadLogsUnlocked()
+    }
+
+    private func loadLogsUnlocked() -> [FlowLogEntry] {
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName),
               let data = try? Data(contentsOf: url),
               let logs = try? decoder.decode([FlowLogEntry].self, from: data) else {
@@ -323,8 +331,9 @@ public final class AppRouteStore {
     }
 
     public func appendLog(_ entry: FlowLogEntry, maxCount: Int = 80) {
+        ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
-        var logs = loadLogs()
+        var logs = loadLogsUnlocked()
         logs.insert(entry, at: 0)
         if logs.count > maxCount {
             logs = Array(logs.prefix(maxCount))
@@ -335,6 +344,7 @@ public final class AppRouteStore {
     }
 
     public func clearLogs() {
+        ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
         try? FileManager.default.removeItem(at: url)
     }

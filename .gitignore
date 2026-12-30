@@ -1,6 +1,7 @@
-# macOS / Windows
+# macOS / Windows / Local agent folders
 .DS_Store
 Thumbs.db
+.workbuddy/
 
 # Build outputs
 build/
