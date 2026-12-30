@@ -78,12 +78,17 @@ func isSubscriptionInfoNode(node ParsedNode) bool {
 	keywords := []string{
 		"剩余流量", "流量剩余", "已用流量", "套餐到期", "到期时间", "有效期至", "距离下次重置",
 		"下次重置", "流量重置", "官网", "官方网址", "订阅地址", "刷新订阅", "购买套餐", "续费",
+		"条线路", "去重线路",
 		"traffic", "remaining", "expire", "expiry", "subscription url", "official website",
 	}
 	for _, kw := range keywords {
 		if strings.Contains(name, kw) {
 			return true
 		}
+	}
+	if strings.Contains(name, "过滤") &&
+		(strings.Contains(name, "线路") || strings.Contains(name, "节点")) {
+		return true
 	}
 	// Common airport remarks such as "剩余 80.5 GB" or "100 GB / 月" with no node purpose.
 	if strings.Contains(name, "gb") || strings.Contains(name, "tb") {

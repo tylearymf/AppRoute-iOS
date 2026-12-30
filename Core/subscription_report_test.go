@@ -38,6 +38,27 @@ func TestAnalyzeSubscriptionRefusesAllInfoOnlyPayload(t *testing.T) {
 	}
 }
 
+func TestAnalyzeSubscriptionFiltersLineFilterNoticeNode(t *testing.T) {
+	lines := []string{
+		"vless://11111111-1111-1111-1111-111111111111@notice.example.com:443#" + url.PathEscape("过滤掉 10 条线路"),
+		"vless://11111111-1111-1111-1111-111111111111@us1.example.com:443#" + url.PathEscape("美国 LA-优化 2-GPT"),
+	}
+	out, err := AnalyzeSubscription(strings.Join(lines, "\n"))
+	if err != nil {
+		t.Fatalf("AnalyzeSubscription failed: %v", err)
+	}
+	var result SubscriptionAnalysis
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if result.KeptCount != 1 || result.FilteredInfoCount != 1 {
+		t.Fatalf("unexpected summary: %+v", result)
+	}
+	if len(result.Nodes) != 1 || result.Nodes[0].Name != "美国 LA-优化 2-GPT" {
+		t.Fatalf("notice node was not filtered first: %+v", result.Nodes)
+	}
+}
+
 func TestAnalyzeSubscriptionKeepsNormalGBNamedNode(t *testing.T) {
 	raw := "vless://11111111-1111-1111-1111-111111111111@example.com:443#" + url.PathEscape("香港 GB 专线")
 	out, err := AnalyzeSubscription(raw)

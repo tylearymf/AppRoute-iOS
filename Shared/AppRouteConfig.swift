@@ -10,33 +10,59 @@ public enum AppRouteConstants {
         return fallback
     }
 
-    private static func readAppGroupFromProvision() -> String? {
+    private static func readProvisionAppGroups() -> [String] {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url),
               let raw = String(data: data, encoding: .isoLatin1),
               let startRange = raw.range(of: "<?xml"),
               let endRange = raw.range(of: "</plist>") else {
-            return nil
+            return []
         }
         let xml = String(raw[startRange.lowerBound..<endRange.upperBound])
         guard let xmlData = xml.data(using: .utf8),
               let plist = try? PropertyListSerialization.propertyList(from: xmlData, format: nil) as? [String: Any],
               let entitlements = plist["Entitlements"] as? [String: Any],
-              let groups = entitlements["com.apple.security.application-groups"] as? [String],
-              let first = groups.first,
-              !first.isEmpty else {
-            return nil
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return []
         }
-        return first
+        return groups.filter { !$0.isEmpty }
     }
 
-    /// Resolves App Group at runtime from embedded.mobileprovision first so resigned IPAs work without rebuilding.
+    /// Resolves an App Group that the binary's code-signing entitlements can actually open.
+    /// Falls back to Info.plist / embedded.mobileprovision values so resigned IPAs work
+    /// even when embedded.mobileprovision lists a group not granted to the binary.
     public static let appGroupId: String = {
-        if let provisionGroup = readAppGroupFromProvision() {
-            return provisionGroup
+        var candidates: [String] = []
+        let infoGroup = infoString("AppRouteAppGroupId", fallback: "")
+        if !infoGroup.isEmpty && !infoGroup.hasPrefix("$(") {
+            candidates.append(infoGroup)
         }
-        return infoString("AppRouteAppGroupId", fallback: "group.com.approute.ios")
+        for group in readProvisionAppGroups() where !candidates.contains(group) {
+            candidates.append(group)
+        }
+        if candidates.isEmpty {
+            candidates.append("group.com.approute.ios")
+        }
+        for group in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
+                return group
+            }
+        }
+        return candidates[0]
     }()
+
+    /// Candidate App Group IDs for diagnostics display.
+    public static func appGroupCandidatesForDiagnostics() -> [String] {
+        var candidates: [String] = []
+        let infoGroup = infoString("AppRouteAppGroupId", fallback: "")
+        if !infoGroup.isEmpty && !infoGroup.hasPrefix("$(") {
+            candidates.append(infoGroup)
+        }
+        for group in readProvisionAppGroups() where !candidates.contains(group) {
+            candidates.append(group)
+        }
+        return candidates
+    }
 
     public static let mainBundleId: String = {
         let currentId = Bundle.main.bundleIdentifier ?? ""
@@ -109,6 +135,18 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
     public var password: String
     public var outboundJSON: String?
     public var subscriptionSourceId: String?
+
+    /// Picks a sensible default proxy node, skipping leftover announcement/notice entries.
+    public static func preferredDefault(from nodes: [ProxyNode]) -> ProxyNode? {
+        let noticeKeywords = [
+            "过滤", "条线路", "剩余流量", "流量剩余", "套餐到期", "到期时间", "有效期至",
+            "官网", "官方网址", "订阅地址", "刷新订阅", "购买套餐", "续费", "expire", "remaining"
+        ]
+        return nodes.first(where: { node in
+            let lower = node.name.lowercased()
+            return !noticeKeywords.contains(where: { lower.contains($0) })
+        }) ?? nodes.first
+    }
 
     public init(
         id: String = UUID().uuidString,

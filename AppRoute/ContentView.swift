@@ -734,7 +734,7 @@ struct ContentView: View {
                 config.rules[idx].routeMode = newMode
                 if newMode == .direct {
                     config.rules[idx].targetNodeId = AppRouteConstants.directNodeId
-                } else if config.rules[idx].targetNodeId == AppRouteConstants.directNodeId, let first = config.nodes.first {
+                } else if config.rules[idx].targetNodeId == AppRouteConstants.directNodeId, let first = ProxyNode.preferredDefault(from: config.nodes) {
                     config.rules[idx].targetNodeId = first.id
                 }
                 persistAndNotify(changedBundleId: item.bundleId)
@@ -827,7 +827,7 @@ struct ContentView: View {
                 config.defaultRouteMode = newMode
                 if newMode == .direct {
                     config.defaultNodeId = AppRouteConstants.directNodeId
-                } else if config.defaultNodeId == AppRouteConstants.directNodeId, let first = config.nodes.first {
+                } else if config.defaultNodeId == AppRouteConstants.directNodeId, let first = ProxyNode.preferredDefault(from: config.nodes) {
                     config.defaultNodeId = first.id
                 }
                 persistAndNotify(changedBundleId: nil)
@@ -1226,6 +1226,12 @@ struct ContentView: View {
                                 diagnosticRow(label: "MDM Provider ID", value: mdmProviderId, isMono: true)
                                 diagnosticRow(label: "签名 App ID", value: appexProvisionAppId, isMono: true)
                                 diagnosticRow(label: "最近断开 / 报错", value: lastDisconnectErrorText, isAlert: lastDisconnectErrorText != "无")
+                                if !appGroupOK {
+                                    Text("App Group 容器不可写：重签时主 App / 扩展二进制 Entitlements 里的 App Group 必须与描述文件一致，且该 Group 已在开发者后台绑定到 App ID。否则修改规则无法保存并同步给扩展。候选组：\(AppRouteConstants.appGroupCandidatesForDiagnostics().joined(separator: ", "))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
 

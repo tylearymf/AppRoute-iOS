@@ -832,7 +832,7 @@ struct AddRuleSheet: View {
                                 .onChange(of: selectedMode) { _, newMode in
                                     if newMode == .direct {
                                         selectedNodeId = AppRouteConstants.directNodeId
-                                    } else if selectedNodeId == AppRouteConstants.directNodeId, let first = nodes.first {
+                                    } else if selectedNodeId == AppRouteConstants.directNodeId, let first = ProxyNode.preferredDefault(from: nodes) {
                                         selectedNodeId = first.id
                                     }
                                 }
@@ -912,7 +912,7 @@ struct AddRuleSheet: View {
             }
             .glassSheetNavigation("添加应用规则") { dismiss() }
             .onAppear {
-                if let first = nodes.first {
+                if let first = ProxyNode.preferredDefault(from: nodes) {
                     selectedNodeId = first.id
                 } else {
                     selectedMode = .direct
