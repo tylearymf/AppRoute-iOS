@@ -154,8 +154,40 @@ public struct AppSplitRule: Codable, Identifiable, Hashable {
 public struct AppRouteConfig: Codable {
     public var nodes: [ProxyNode]
     public var rules: [AppSplitRule]
+    public var defaultNodeId: String
     public var rejectQUIC443: Bool
     public var subscriptionURL: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case nodes
+        case rules
+        case defaultNodeId
+        case rejectQUIC443
+        case subscriptionURL
+    }
+
+    public init(
+        nodes: [ProxyNode],
+        rules: [AppSplitRule],
+        defaultNodeId: String = AppRouteConstants.directNodeId,
+        rejectQUIC443: Bool = true,
+        subscriptionURL: String? = ""
+    ) {
+        self.nodes = nodes
+        self.rules = rules
+        self.defaultNodeId = defaultNodeId
+        self.rejectQUIC443 = rejectQUIC443
+        self.subscriptionURL = subscriptionURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.nodes = try c.decodeIfPresent([ProxyNode].self, forKey: .nodes) ?? []
+        self.rules = try c.decodeIfPresent([AppSplitRule].self, forKey: .rules) ?? []
+        self.defaultNodeId = try c.decodeIfPresent(String.self, forKey: .defaultNodeId) ?? AppRouteConstants.directNodeId
+        self.rejectQUIC443 = try c.decodeIfPresent(Bool.self, forKey: .rejectQUIC443) ?? true
+        self.subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
+    }
 
     public static func defaultConfig() -> AppRouteConfig {
         AppRouteConfig(
@@ -166,6 +198,7 @@ public struct AppRouteConfig: Codable {
                 AppSplitRule(displayName: "Edge", bundleId: "com.microsoft.msedge", targetNodeId: AppRouteConstants.directNodeId, enabled: true),
                 AppSplitRule(displayName: "Telegram", bundleId: "ph.telegra.Telegraph", targetNodeId: AppRouteConstants.directNodeId, enabled: false)
             ],
+            defaultNodeId: AppRouteConstants.directNodeId,
             rejectQUIC443: true,
             subscriptionURL: ""
         )

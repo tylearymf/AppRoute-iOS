@@ -135,6 +135,226 @@ private struct ParsedGoNode: Codable {
     let outboundJSON: String
 }
 
+// MARK: - Full-Port Local VPN Scanner Sheet
+private struct ScannedLocalPort: Codable, Identifiable {
+    let port: Int
+    let protocolType: String
+    let recommendedProto: String
+    let googleOK: Bool
+    let authRequired: Bool
+    let latencyMs: Int
+    let detail: String
+
+    var id: Int { port }
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case protocolType = "protocol"
+        case recommendedProto
+        case googleOK
+        case authRequired
+        case latencyMs
+        case detail
+    }
+}
+
+struct ScanLocalVPNSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var isScanning = false
+    @State private var scannedOnce = false
+    @State private var allResults: [ScannedLocalPort] = []
+    @State private var showOtherOpenPorts = false
+    @State private var errorMsg: String?
+    let onSelect: (ProxyNode, Bool) -> Void
+
+    private var verifiedVPNPorts: [ScannedLocalPort] {
+        allResults.filter(\.googleOK)
+    }
+
+    private var otherOpenPorts: [ScannedLocalPort] {
+        allResults.filter { !$0.googleOK }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        if isScanning {
+                            ProgressView()
+                            Text("正在扫描 127.0.0.1:1~65535 并测试 Google 连通性…")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        } else {
+                            Button {
+                                startScan()
+                            } label: {
+                                Label(scannedOnce ? "重新全端口扫描" : "开始全端口扫描 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        }
+                        Spacer()
+                        if isScanning {
+                            Button("取消", role: .destructive) {
+                                ApproutecoreCancelLocalScan()
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+                } footer: {
+                    Text("自动跳过本应用内嵌端口 10808；仅当端口支持 SOCKS5/HTTP 且实测可访问 https://www.google.com/generate_204 时才判定为可用 VPN 端口。")
+                }
+
+                if let errorMsg {
+                    Section("提示") {
+                        Text(errorMsg)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                    }
+                }
+
+                Section("可用 VPN 端口（已测通 Google）") {
+                    if isScanning {
+                        Text("扫描完成后将在此显示已测通的代理端口…")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    } else if verifiedVPNPorts.isEmpty {
+                        Text(scannedOnce
+                             ? "未检测到可访问 Google 的本机代理端口。说明当前 VPN 可能是纯 TUN 虚拟网卡模式（未开放本地端口），或当前节点无法连通 Google。"
+                             : "请先开启需要协同使用的 VPN 客户端，再开始扫描。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    } else {
+                        ForEach(verifiedVPNPorts) { item in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("127.0.0.1:\(item.port)")
+                                        .font(.subheadline.bold().monospaced())
+                                    Text(item.protocolType)
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(Color.green)
+                                    Spacer()
+                                    if item.latencyMs > 0 {
+                                        Text("\(item.latencyMs) ms")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(item.latencyMs < 400 ? Color.green : Color.orange)
+                                    }
+                                }
+                                Text(item.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                HStack {
+                                    Button("添加并设为默认回退") {
+                                        let proto = item.recommendedProto == "HTTP" ? "HTTP" : "SOCKS5"
+                                        let node = ProxyNode(
+                                            id: "local-\(item.port)",
+                                            name: "本机VPN (\(item.port))",
+                                            protocolType: proto,
+                                            host: "127.0.0.1",
+                                            port: UInt16(item.port)
+                                        )
+                                        onSelect(node, true)
+                                        dismiss()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button("仅添加节点") {
+                                        let proto = item.recommendedProto == "HTTP" ? "HTTP" : "SOCKS5"
+                                        let node = ProxyNode(
+                                            id: "local-\(item.port)",
+                                            name: "本机VPN (\(item.port))",
+                                            protocolType: proto,
+                                            host: "127.0.0.1",
+                                            port: UInt16(item.port)
+                                        )
+                                        onSelect(node, false)
+                                        dismiss()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                if !otherOpenPorts.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $showOtherOpenPorts) {
+                            ForEach(otherOpenPorts) { item in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("127.0.0.1:\(item.port)")
+                                            .font(.caption.bold().monospaced())
+                                        Text(item.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    Spacer()
+                                    Text(item.authRequired ? "\(item.protocolType) 需认证" : item.protocolType)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(item.authRequired ? Color.orange : Color.secondary)
+                                }
+                            }
+                        } label: {
+                            Text("显示其他开放端口（\(otherOpenPorts.count) 个未通 Google / 需认证）")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("扫描本机 VPN 端口")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        ApproutecoreCancelLocalScan()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                if !scannedOnce && !isScanning {
+                    startScan()
+                }
+            }
+            .onDisappear {
+                ApproutecoreCancelLocalScan()
+            }
+        }
+    }
+
+    private func startScan() {
+        isScanning = true
+        errorMsg = nil
+        allResults = []
+        DispatchQueue.global(qos: .userInitiated).async {
+            var scanErr: NSError?
+            let jsonStr = ApproutecoreScanLocalVPNPorts(10808, 3500, &scanErr)
+            DispatchQueue.main.async {
+                isScanning = false
+                scannedOnce = true
+                if let scanErr {
+                    errorMsg = scanErr.localizedDescription
+                    return
+                }
+                if let data = jsonStr.data(using: .utf8),
+                   let decoded = try? JSONDecoder().decode([ScannedLocalPort].self, from: data) {
+                    allResults = decoded
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Add Manual Node Sheet
 struct AddNodeSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -191,43 +411,70 @@ struct AddNodeSheet: View {
 }
 
 // MARK: - Add Rule Sheet
+private struct PresetAppItem: Identifiable {
+    let name: String
+    let bundleId: String
+    var id: String { bundleId }
+}
+
+private struct PresetAppCategory: Identifiable {
+    let title: String
+    let items: [PresetAppItem]
+    var id: String { title }
+}
+
 struct AddRuleSheet: View {
     @Environment(\.dismiss) private var dismiss
     let nodes: [ProxyNode]
     @State private var displayName = ""
     @State private var bundleId = ""
     @State private var selectedNodeId = AppRouteConstants.directNodeId
+    @State private var searchText = ""
     let onAdd: (AppSplitRule) -> Void
 
-    private let presets: [(String, String)] = [
-        ("Safari", "com.apple.mobilesafari"),
-        ("Chrome", "com.google.chrome.ios"),
-        ("Edge", "com.microsoft.msedge"),
-        ("Telegram", "ph.telegra.Telegraph"),
-        ("TikTok", "com.zhiliaoapp.musically"),
-        ("X (Twitter)", "com.atebits.Tweetie2"),
-        ("YouTube", "com.google.ios.youtube"),
-        ("ChatGPT", "com.openai.chat"),
-        ("Claude", "com.anthropic.claude")
+    private let presetCategories: [PresetAppCategory] = [
+        PresetAppCategory(title: "AI 工具", items: [
+            PresetAppItem(name: "ChatGPT", bundleId: "com.openai.chat"),
+            PresetAppItem(name: "Claude", bundleId: "com.anthropic.claude"),
+            PresetAppItem(name: "Gemini", bundleId: "com.google.gemini"),
+            PresetAppItem(name: "Grok", bundleId: "ai.x.GrokApp"),
+            PresetAppItem(name: "Muse", bundleId: "com.facebook.hatch"),
+            PresetAppItem(name: "Antigravity", bundleId: "com.google.Antigravity")
+        ]),
+        PresetAppCategory(title: "社交与通讯", items: [
+            PresetAppItem(name: "Telegram", bundleId: "ph.telegra.Telegraph"),
+            PresetAppItem(name: "X (Twitter)", bundleId: "com.atebits.Tweetie2"),
+            PresetAppItem(name: "Discord", bundleId: "com.hammerandchisel.discord"),
+            PresetAppItem(name: "WhatsApp", bundleId: "net.whatsapp.WhatsApp"),
+            PresetAppItem(name: "Instagram", bundleId: "com.burbn.instagram"),
+            PresetAppItem(name: "Threads", bundleId: "com.burbn.barcelona"),
+            PresetAppItem(name: "Reddit", bundleId: "com.reddit.Reddit")
+        ]),
+        PresetAppCategory(title: "影音与娱乐", items: [
+            PresetAppItem(name: "YouTube", bundleId: "com.google.ios.youtube"),
+            PresetAppItem(name: "TikTok", bundleId: "com.zhiliaoapp.musically")
+        ]),
+        PresetAppCategory(title: "浏览器", items: [
+            PresetAppItem(name: "Safari", bundleId: "com.apple.mobilesafari"),
+            PresetAppItem(name: "Chrome", bundleId: "com.google.chrome.ios"),
+            PresetAppItem(name: "Edge", bundleId: "com.microsoft.msedge")
+        ])
     ]
+
+    private var filteredCategories: [PresetAppCategory] {
+        let kw = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !kw.isEmpty else { return presetCategories }
+        return presetCategories.compactMap { category in
+            let matched = category.items.filter {
+                $0.name.lowercased().contains(kw) || $0.bundleId.lowercased().contains(kw)
+            }
+            return matched.isEmpty ? nil : PresetAppCategory(title: category.title, items: matched)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("快速预设") {
-                    ForEach(presets, id: \.1) { item in
-                        Button {
-                            displayName = item.0
-                            bundleId = item.1
-                        } label: {
-                            HStack {
-                                Text(item.0)
-                                Spacer()
-                                Text(item.1).font(.caption2.monospaced()).foregroundStyle(Color.secondary)
-                            }
-                        }
-                    }
-                }
                 Section("应用信息") {
                     TextField("显示名称", text: $displayName)
                     TextField("Bundle ID", text: $bundleId)
@@ -240,7 +487,27 @@ struct AddRuleSheet: View {
                         }
                     }
                 }
+
+                ForEach(filteredCategories) { category in
+                    Section("快速预设 · \(category.title)") {
+                        ForEach(category.items) { item in
+                            Button {
+                                displayName = item.name
+                                bundleId = item.bundleId
+                            } label: {
+                                HStack {
+                                    Text(item.name)
+                                    Spacer()
+                                    Text(item.bundleId)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(Color.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            .searchable(text: $searchText, prompt: "搜索预设应用或 Bundle ID")
             .navigationTitle("添加应用规则")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

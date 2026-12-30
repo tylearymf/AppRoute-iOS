@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var showImportSub = false
     @State private var showAddNode = false
     @State private var showAddRule = false
+    @State private var showScanLocal = false
 
     private var enabledRulesCount: Int {
         config.rules.filter(\.enabled).count
@@ -53,6 +54,11 @@ struct ContentView: View {
                             showImportSub = true
                         } label: {
                             Label("导入订阅 / 分享链接", systemImage: "square.and.arrow.down")
+                        }
+                        Button {
+                            showScanLocal = true
+                        } label: {
+                            Label("扫描本机 VPN 端口 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
                         }
                         Button {
                             showAddNode = true
@@ -112,6 +118,17 @@ struct ContentView: View {
                     config.rules.append(newRule)
                     persistAndNotify(changedBundleId: newRule.bundleId)
                     showToast("已添加 \(newRule.displayName)")
+                }
+            }
+            .sheet(isPresented: $showScanLocal) {
+                ScanLocalVPNSheet { node, setAsDefault in
+                    config.nodes.removeAll { $0.host == node.host && $0.port == node.port }
+                    config.nodes.append(node)
+                    if setAsDefault {
+                        config.defaultNodeId = node.id
+                    }
+                    persistAndNotify(changedBundleId: nil)
+                    showToast(setAsDefault ? "已添加并设为默认回退节点" : "已添加本机 VPN 节点")
                 }
             }
             .overlay(alignment: .bottom) {
@@ -209,6 +226,12 @@ struct ContentView: View {
                     .onChange(of: config.rejectQUIC443) { _, _ in
                         persistAndNotify(changedBundleId: nil)
                     }
+                Button {
+                    showScanLocal = true
+                } label: {
+                    Label("扫描本机全端口 (1~65535)", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline)
+                }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.shield")
@@ -229,6 +252,27 @@ struct ContentView: View {
     // MARK: - 2. Per-App Split Rules
     private var appRulesSection: some View {
         Section {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.15))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.orange)
+                }
+                Picker("关闭开关 / 默认回退", selection: $config.defaultNodeId) {
+                    Text("直连 (DIRECT)").tag(AppRouteConstants.directNodeId)
+                    ForEach(config.nodes) { node in
+                        Text("\(node.name) [\(node.protocolType)]").tag(node.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .onChange(of: config.defaultNodeId) { _, _ in
+                    persistAndNotify(changedBundleId: nil)
+                }
+            }
+
             ForEach($config.rules) { $rule in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
@@ -285,7 +329,7 @@ struct ContentView: View {
         } header: {
             Text("按应用指定节点")
         } footer: {
-            Text("开启独立开关时按选定节点转发，关闭开关或未配置规则的应用默认直连（DIRECT）；切换节点后会自动断开旧连接秒级生效。")
+            Text("开启独立开关时按选定节点转发，关闭开关或未配置规则的应用按上方「默认回退」转发（默认直连 DIRECT，也可设为本机 VPN 端口）；切换节点后会自动断开旧连接秒级生效。")
         }
     }
 
@@ -525,7 +569,12 @@ struct ContentView: View {
             if lower.contains("telegraph") || lower.contains("telegram") { return ("paperplane.fill", .cyan) }
             if lower.contains("youtube") { return ("play.rectangle.fill", .red) }
             if lower.contains("musically") || lower.contains("tiktok") { return ("music.note", .pink) }
-            if lower.contains("openai") || lower.contains("claude") { return ("sparkles", .purple) }
+            if lower.contains("openai") || lower.contains("claude") || lower.contains("gemini") || lower.contains("grok") || lower.contains("hatch") || lower.contains("antigravity") { return ("sparkles", .purple) }
+            if lower.contains("discord") { return ("headphones", .indigo) }
+            if lower.contains("whatsapp") { return ("phone.bubble.fill", .green) }
+            if lower.contains("instagram") { return ("camera.fill", .pink) }
+            if lower.contains("barcelona") || lower.contains("threads") { return ("at", .primary) }
+            if lower.contains("reddit") { return ("flame.fill", .orange) }
             if lower.contains("tweetie") { return ("bubble.left.fill", .indigo) }
             return ("app.fill", .accentColor)
         }()

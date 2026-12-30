@@ -240,11 +240,14 @@ final class AppProxyProvider: NEAppProxyProvider {
     // MARK: - Flow Tracking
     private func resolveNode(for bundleId: String) -> ProxyNode? {
         lock.lock(); defer { lock.unlock() }
-        guard let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }),
-              matched.targetNodeId != AppRouteConstants.directNodeId else {
-            return nil
+        let targetId: String
+        if let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) {
+            targetId = matched.targetNodeId
+        } else {
+            targetId = config.defaultNodeId
         }
-        return config.nodes.first(where: { $0.id == matched.targetNodeId })
+        if targetId == AppRouteConstants.directNodeId { return nil }
+        return config.nodes.first(where: { $0.id == targetId })
     }
 
     private func trackFlow(_ flow: NEAppProxyFlow, bundleId: String) {
