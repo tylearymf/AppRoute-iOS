@@ -2,6 +2,8 @@
 .DS_Store
 Thumbs.db
 .workbuddy/
+design-previews/
+*.miora
 
 # Build outputs
 build/
