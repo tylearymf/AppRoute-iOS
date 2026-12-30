@@ -2,88 +2,44 @@ import SwiftUI
 import UIKit
 
 enum GlassTheme {
-    static let accent = Color(red: 0.24, green: 0.56, blue: 1.0)
-    static let cyan = Color(red: 0.12, green: 0.78, blue: 0.92)
-    static let violet = Color(red: 0.48, green: 0.36, blue: 1.0)
-    static let mint = Color(red: 0.14, green: 0.82, blue: 0.62)
-    static let coral = Color(red: 1.0, green: 0.42, blue: 0.42)
+    static let accent = Color.accentColor
+    static let cyan = Color.accentColor
+    static let violet = Color.accentColor
+    static let mint = Color(uiColor: .systemGreen)
+    static let coral = Color(uiColor: .systemRed)
 
-    static func backgroundTop(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.055, green: 0.075, blue: 0.14)
-            : Color(red: 0.91, green: 0.95, blue: 1.0)
+    static var pageBackground: Color {
+        Color(uiColor: .systemGroupedBackground)
     }
 
-    static func backgroundBottom(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.09, green: 0.06, blue: 0.17)
-            : Color(red: 0.96, green: 0.92, blue: 1.0)
+    static var cardBackground: Color {
+        Color(uiColor: .secondarySystemGroupedBackground)
     }
 }
 
-// MARK: - Ambient Canvas
-
+// Kept for call-site compatibility. The background is intentionally plain so
+// native Liquid Glass materials remain legible and understated.
 struct AuroraBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isAnimating = false
-
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                LinearGradient(
-                    colors: [GlassTheme.backgroundTop(colorScheme), GlassTheme.backgroundBottom(colorScheme)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-
-                Circle()
-                    .fill(RadialGradient(colors: [GlassTheme.accent.opacity(colorScheme == .dark ? 0.48 : 0.32), .clear], center: .center, startRadius: 4, endRadius: 230))
-                    .frame(width: 460, height: 460)
-                    .position(x: proxy.size.width * 0.12 + (isAnimating ? 34 : -10), y: proxy.size.height * 0.13 + (isAnimating ? 22 : -18))
-
-                Circle()
-                    .fill(RadialGradient(colors: [GlassTheme.violet.opacity(colorScheme == .dark ? 0.40 : 0.26), .clear], center: .center, startRadius: 4, endRadius: 240))
-                    .frame(width: 480, height: 480)
-                    .position(x: proxy.size.width * 0.98 + (isAnimating ? -42 : 12), y: proxy.size.height * 0.36 + (isAnimating ? -28 : 24))
-
-                Circle()
-                    .fill(RadialGradient(colors: [GlassTheme.cyan.opacity(colorScheme == .dark ? 0.26 : 0.22), .clear], center: .center, startRadius: 4, endRadius: 210))
-                    .frame(width: 420, height: 420)
-                    .position(x: proxy.size.width * 0.25 + (isAnimating ? 30 : -20), y: proxy.size.height * 0.82 + (isAnimating ? -24 : 30))
-
-                RoundedRectangle(cornerRadius: 80, style: .continuous)
-                    .fill(GlassTheme.mint.opacity(colorScheme == .dark ? 0.12 : 0.12))
-                    .frame(width: 320, height: 160)
-                    .rotationEffect(.degrees(-28))
-                    .blur(radius: 50)
-                    .position(x: proxy.size.width * 0.82, y: proxy.size.height * 0.68)
-            }
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 10).repeatForever(autoreverses: true)) {
-                isAnimating = true
-            }
-        }
+        GlassTheme.pageBackground
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
     }
 }
 
 extension View {
     func glassCanvas() -> some View {
-        background(AuroraBackground())
+        background(GlassTheme.pageBackground.ignoresSafeArea())
     }
 }
 
-// MARK: - Liquid Glass Surface
+// MARK: - Glass Surface
 
 struct LiquidGlassModifier<S: Shape>: ViewModifier {
     let shape: S
     var tint: Color? = nil
     var interactive: Bool = false
-    var borderStrength: Double = 0.24
+    var borderStrength: Double = 0.08
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -99,16 +55,12 @@ struct LiquidGlassModifier<S: Shape>: ViewModifier {
     }
 
     #if compiler(>=6.2)
+    @available(iOS 26.0, *)
     private func nativeGlass(_ content: Content) -> some View {
         let glass: Glass = {
-            var g: Glass = .regular
-            if let tint {
-                g = g.tint(tint.opacity(0.18))
-            }
-            if interactive {
-                g = g.interactive()
-            }
-            return g
+            var value: Glass = .regular
+            if interactive { value = value.interactive() }
+            return value
         }()
         return content.glassEffect(glass, in: shape)
     }
@@ -118,36 +70,21 @@ struct LiquidGlassModifier<S: Shape>: ViewModifier {
         content
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial)
-                    shape.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.03), Color.white.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    shape.fill(.regularMaterial)
                     if let tint {
-                        shape.fill(tint.opacity(0.08))
+                        shape.fill(tint.opacity(0.03))
                     }
                 }
             }
             .overlay {
-                shape.stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(borderStrength + 0.12), Color.white.opacity(0.06), tint?.opacity(0.28) ?? Color.white.opacity(borderStrength)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.9
-                )
+                shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             }
-            .shadow(color: Color.black.opacity(0.14), radius: 24, x: 0, y: 12)
-            .shadow(color: (tint ?? GlassTheme.accent).opacity(0.08), radius: 12, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
     }
 }
 
 extension View {
-    func liquidGlass<S: Shape>(in shape: S, tint: Color? = nil, interactive: Bool = false, borderStrength: Double = 0.24) -> some View {
+    func liquidGlass<S: Shape>(in shape: S, tint: Color? = nil, interactive: Bool = false, borderStrength: Double = 0.08) -> some View {
         modifier(LiquidGlassModifier(shape: shape, tint: tint, interactive: interactive, borderStrength: borderStrength))
     }
 }
@@ -157,30 +94,24 @@ extension View {
 private struct GlassFallbackButtonStyle: ButtonStyle {
     let prominent: Bool
     let tint: Color
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(prominent ? Color.white : tint)
             .padding(.horizontal, 16)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .background {
                 if prominent {
-                    Capsule().fill(
-                        LinearGradient(colors: [tint, tint.opacity(0.78)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
+                    Capsule().fill(tint)
                 } else {
-                    Capsule().fill(.ultraThinMaterial)
-                    Capsule().fill(tint.opacity(0.09))
+                    Capsule().fill(Color(uiColor: .secondarySystemFill))
                 }
             }
-            .overlay {
-                Capsule().stroke(Color.white.opacity(prominent ? 0.36 : 0.20), lineWidth: 0.8)
-            }
-            .shadow(color: prominent ? tint.opacity(0.28) : Color.black.opacity(0.10), radius: 12, y: 5)
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: configuration.isPressed)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
@@ -190,9 +121,9 @@ extension View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             if prominent {
-                self.buttonStyle(.glassProminent).tint(tint)
+                self.buttonStyle(.glassProminent)
             } else {
-                self.buttonStyle(.glass).tint(tint)
+                self.buttonStyle(.glass)
             }
         } else {
             self.buttonStyle(GlassFallbackButtonStyle(prominent: prominent, tint: tint))
@@ -213,57 +144,48 @@ struct GlassSegmentedControl<Value: Hashable>: View {
     let options: [Option]
     @Binding var selection: Value
     var tint: Color = GlassTheme.accent
-    @Namespace private var namespace
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        selection = option.value
-                    }
+                    selection = option.value
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if let icon = option.icon {
                             Image(systemName: icon)
-                                .font(.caption2.weight(.bold))
+                                .font(.caption2.weight(.semibold))
                         }
                         Text(option.title)
-                            .font(.caption.weight(.semibold))
+                            .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(selection == option.value ? tint : Color.secondary)
+                    .foregroundStyle(Color.primary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .contentShape(Capsule())
+                    .padding(.vertical, 8)
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .background {
                         if selection == option.value {
-                            Capsule()
-                                .fill(tint.opacity(0.17))
-                                .overlay { Capsule().stroke(tint.opacity(0.28), lineWidth: 0.8) }
-                                .matchedGeometryEffect(id: "activeSegment", in: namespace)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color(uiColor: .systemBackground))
+                                .shadow(color: Color.black.opacity(0.06), radius: 3, y: 1)
                         }
                     }
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(4)
-        .liquidGlass(in: Capsule(), tint: tint, interactive: true)
+        .padding(2)
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 }
 
 struct GlassTextFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.14), lineWidth: 0.8)
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -273,15 +195,15 @@ extension View {
     }
 }
 
-// MARK: - Reusable Cards & Labels
+// MARK: - Cards & Labels
 
 struct GlassCard<Content: View>: View {
-    var cornerRadius: CGFloat = 28
-    var padding: CGFloat = 18
+    var cornerRadius: CGFloat = 20
+    var padding: CGFloat = 16
     var tint: Color? = nil
     var content: Content
 
-    init(cornerRadius: CGFloat = 28, padding: CGFloat = 18, tint: Color? = nil, @ViewBuilder content: () -> Content) {
+    init(cornerRadius: CGFloat = 20, padding: CGFloat = 16, tint: Color? = nil, @ViewBuilder content: () -> Content) {
         self.cornerRadius = cornerRadius
         self.padding = padding
         self.tint = tint
@@ -294,32 +216,24 @@ struct GlassCard<Content: View>: View {
         }
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), tint: tint)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
 struct GlassIconBadge: View {
     let icon: String
     var color: Color = GlassTheme.accent
-    var size: CGFloat = 44
+    var size: CGFloat = 40
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [color.opacity(0.28), color.opacity(0.10)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-                .stroke(color.opacity(0.26), lineWidth: 0.8)
-            Image(systemName: icon)
-                .font(.system(size: size * 0.44, weight: .semibold))
-                .foregroundStyle(color)
-        }
-        .frame(width: size, height: size)
+        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+            .fill(color.opacity(0.10))
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: icon)
+                    .font(.system(size: size * 0.43, weight: .medium))
+                    .foregroundStyle(color)
+            }
     }
 }
 
@@ -332,16 +246,15 @@ struct GlassPill: View {
         HStack(spacing: 4) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 7, weight: .semibold))
             }
             Text(text)
-                .font(.caption2.weight(.semibold))
+                .font(.caption2.weight(.medium))
         }
         .foregroundStyle(color)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(color.opacity(0.13), in: Capsule())
-        .overlay { Capsule().stroke(color.opacity(0.22), lineWidth: 0.6) }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.10), in: Capsule())
     }
 }
 
@@ -367,9 +280,12 @@ struct GlassSectionHeader<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             if let icon {
-                GlassIconBadge(icon: icon, color: iconColor, size: 40)
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 22)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -407,10 +323,12 @@ struct GlassEmptyState: View {
     var color: Color = GlassTheme.accent
 
     var body: some View {
-        VStack(spacing: 10) {
-            GlassIconBadge(icon: icon, color: color, size: 50)
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.title2)
+                .foregroundStyle(.secondary)
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.subheadline.weight(.medium))
             Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -418,7 +336,7 @@ struct GlassEmptyState: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
     }
 }
 
@@ -429,12 +347,15 @@ struct GlassSheetHeader: View {
     var tint: Color = GlassTheme.accent
 
     var body: some View {
-        GlassCard(tint: tint) {
-            HStack(spacing: 14) {
-                GlassIconBadge(icon: icon, color: tint, size: 54)
+        GlassCard {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                    .frame(width: 28)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
-                        .font(.title3.weight(.bold))
+                        .font(.headline)
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -451,11 +372,9 @@ struct GlassCloseButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.caption.weight(.bold))
-                .frame(width: 32, height: 32)
-                .liquidGlass(in: Circle(), interactive: true)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
         .accessibilityLabel("关闭")
     }
 }

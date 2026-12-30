@@ -10,7 +10,6 @@ private extension View {
     func glassSheetNavigation(_ title: String, onClose: @escaping () -> Void) -> some View {
         navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     GlassCloseButton(action: onClose)
@@ -56,13 +55,13 @@ struct ImportSubscriptionSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "square.and.arrow.down.fill",
                         title: "扩充你的节点池",
                         message: "支持 Clash YAML、Base64 订阅及 VLESS / Trojan / VMess / SS / Hysteria2 等分享链接。",
-                        tint: GlassTheme.violet
+                        tint: GlassTheme.accent
                     )
 
                     GlassSegmentedControl(
@@ -71,11 +70,11 @@ struct ImportSubscriptionSheet: View {
                             .init(value: SubscriptionInputMode.text, title: "批量粘贴内容", icon: "doc.on.clipboard")
                         ],
                         selection: $inputMode,
-                        tint: GlassTheme.violet
+                        tint: GlassTheme.accent
                     )
 
                     if inputMode == .url {
-                        GlassCard(tint: GlassTheme.violet) {
+                        GlassCard(tint: GlassTheme.accent) {
                             VStack(alignment: .leading, spacing: 12) {
                                 fieldLabel("订阅地址或分享链接")
                                 TextField("https://... 或 vmess:// / vless:// / trojan://", text: $subURL)
@@ -92,7 +91,7 @@ struct ImportSubscriptionSheet: View {
                                             .frame(maxWidth: .infinity)
                                     }
                                 }
-                                .glassButton(prominent: true, tint: GlassTheme.violet)
+                                .glassButton(prominent: true, tint: GlassTheme.accent)
                                 .disabled(subURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
 
                                 Text("非 http(s) 开头的链接会直接按分享链接或节点文本解析，不发起网络请求。")
@@ -116,11 +115,7 @@ struct ImportSubscriptionSheet: View {
                                     .frame(minHeight: 160)
                                     .font(.caption.monospaced())
                                     .padding(6)
-                                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                                    }
+                                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                                 Button { parseText(rawContent, sourceURL: nil) } label: {
                                     Label("解析并导入内容", systemImage: "wand.and.stars")
@@ -142,7 +137,7 @@ struct ImportSubscriptionSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .tint(GlassTheme.violet)
+                        .tint(GlassTheme.accent)
                     }
 
                     if let errorMsg {
@@ -271,21 +266,21 @@ struct ScanLocalVPNSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "antenna.radiowaves.left.and.right",
                         title: "发现本机 VPN 端口",
                         message: "扫描 127.0.0.1 的 1~65535 端口，并实测 Google 204 连通性。",
-                        tint: GlassTheme.cyan
+                        tint: GlassTheme.accent
                     )
 
-                    GlassCard(tint: GlassTheme.cyan) {
+                    GlassCard(tint: GlassTheme.accent) {
                         VStack(spacing: 14) {
                             if isScanning {
                                 HStack(spacing: 12) {
                                     ProgressView()
-                                        .tint(GlassTheme.cyan)
+                                        .tint(GlassTheme.accent)
                                     Text("正在深度扫描并验证连通性…")
                                         .font(.subheadline.weight(.medium))
                                     Spacer()
@@ -297,7 +292,7 @@ struct ScanLocalVPNSheet: View {
                                     Label(scannedOnce ? "重新全端口扫描" : "开始全端口扫描 (1~65535)", systemImage: "dot.radiowaves.left.and.right")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .glassButton(prominent: true, tint: GlassTheme.cyan)
+                                .glassButton(prominent: true, tint: GlassTheme.accent)
                             }
 
                             Text("自动跳过 AppRoute 内嵌端口 10808；仅 SOCKS5/HTTP 且实测可访问 Google generate_204 的端口才会列入「可用 VPN 端口」。")
@@ -328,7 +323,7 @@ struct ScanLocalVPNSheet: View {
 
                         if isScanning {
                             GlassCard {
-                                GlassEmptyState(icon: "waveform", title: "正在寻找可用端口", message: "结果会在验证通过后立即出现在这里。", color: GlassTheme.cyan)
+                                GlassEmptyState(icon: "waveform", title: "正在寻找可用端口", message: "结果会在验证通过后立即出现在这里。", color: GlassTheme.accent)
                             }
                         } else if verifiedVPNPorts.isEmpty {
                             GlassCard {
@@ -338,7 +333,7 @@ struct ScanLocalVPNSheet: View {
                                     message: scannedOnce
                                         ? "当前 VPN 可能是纯 TUN 虚拟网卡模式（未开放本地端口），或当前节点无法访问 Google。"
                                         : "请先开启需要协同使用的 VPN 客户端，再点击上方扫描。",
-                                    color: GlassTheme.cyan
+                                    color: GlassTheme.accent
                                 )
                             }
                         } else {
@@ -372,7 +367,7 @@ struct ScanLocalVPNSheet: View {
                             .buttonStyle(.plain)
 
                             if showOtherOpenPorts {
-                                Divider().overlay(Color.white.opacity(0.15)).padding(.vertical, 8)
+                                Divider().overlay(Color.primary.opacity(0.08)).padding(.vertical, 8)
                                 ForEach(otherOpenPorts) { item in
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {
@@ -491,7 +486,7 @@ struct AddNodeSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "server.rack",
@@ -539,7 +534,7 @@ struct AddNodeSheet: View {
 
                     GlassCard {
                         VStack(alignment: .leading, spacing: 14) {
-                            GlassSectionHeader("访问认证", subtitle: "无密码的局域网代理可留空", icon: "key.fill", iconColor: GlassTheme.violet)
+                            GlassSectionHeader("访问认证", subtitle: "无密码的局域网代理可留空", icon: "key.fill", iconColor: GlassTheme.accent)
                             TextField("用户名（可选）", text: $username)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -649,16 +644,16 @@ struct AddRuleSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                 sheetScroll {
                     GlassSheetHeader(
                         icon: "arrow.triangle.branch",
                         title: "创建独立分流",
                         message: "从下方预设快速选择，或直接填写任意目标 App 的 Bundle ID。",
-                        tint: .orange
+                        tint: GlassTheme.accent
                     )
 
-                    GlassCard(tint: .orange) {
+                    GlassCard {
                         VStack(alignment: .leading, spacing: 13) {
                             GlassSectionHeader("路由绑定", icon: "link", iconColor: .orange)
                             TextField("显示名称（留空则用 Bundle ID）", text: $displayName)
@@ -728,7 +723,7 @@ struct AddRuleSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 2)
                     }
-                    .glassButton(prominent: true, tint: .orange)
+                    .glassButton(prominent: true)
                     .disabled(bundleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -764,7 +759,7 @@ struct AddRuleSheet: View {
                     .foregroundStyle(.secondary)
             }
             .padding(13)
-            .liquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), tint: GlassTheme.accent, interactive: true)
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -777,18 +772,19 @@ struct AddRuleSheet: View {
 
     private func presetTile(_ item: PresetAppItem) -> some View {
         let selected = bundleId.caseInsensitiveCompare(item.bundleId) == .orderedSame
-        let color = presetColor(for: item.bundleId)
         return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                displayName = item.name
-                bundleId = item.bundleId
-            }
+            displayName = item.name
+            bundleId = item.bundleId
         } label: {
             HStack(spacing: 10) {
-                GlassIconBadge(icon: presetIcon(for: item.bundleId), color: color, size: 36)
+                Image(systemName: presetIcon(for: item.bundleId))
+                    .font(.subheadline)
+                    .foregroundStyle(selected ? GlassTheme.accent : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(item.bundleId)
@@ -800,10 +796,10 @@ struct AddRuleSheet: View {
             }
             .padding(11)
             .frame(maxWidth: .infinity)
-            .background(selected ? color.opacity(0.18) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(selected ? GlassTheme.accent.opacity(0.10) : Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(selected ? color.opacity(0.65) : Color.white.opacity(0.15), lineWidth: selected ? 1.4 : 0.8)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(selected ? GlassTheme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
             }
         }
         .buttonStyle(.plain)

@@ -49,7 +49,6 @@ private enum ActiveSheet: String, Identifiable {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Namespace private var dockNamespace
 
     @State private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
     @State private var logs: [FlowLogEntry] = []
@@ -110,10 +109,12 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
 
                 VStack(spacing: 0) {
-                    topBar
+                    if selectedTab == .overview {
+                        topBar
+                    }
                     currentPage
                 }
             }
@@ -188,7 +189,9 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
-                    .liquidGlass(in: Capsule(), tint: GlassTheme.mint)
+                    .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                    .overlay { Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5) }
+                    .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 92)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -205,11 +208,10 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("AppRoute")
-                        .font(.system(size: 28, weight: .bold, design: .rounded))
-                    GlassPill(text: "sing-box", color: GlassTheme.violet)
+                        .font(.title.bold())
                 }
-                Text("Per-App 智能分流中枢")
-                    .font(.caption.weight(.medium))
+                Text("应用分流管理")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
@@ -229,7 +231,7 @@ struct ContentView: View {
                 Image(systemName: "plus")
                     .font(.body.weight(.bold))
                     .frame(width: 38, height: 38)
-                    .liquidGlass(in: Circle(), interactive: true)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("添加")
@@ -241,7 +243,7 @@ struct ContentView: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.body.weight(.semibold))
                     .frame(width: 38, height: 38)
-                    .liquidGlass(in: Circle(), interactive: true)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("刷新")
@@ -253,12 +255,11 @@ struct ContentView: View {
                     Image(systemName: "slider.horizontal.3")
                         .font(.body.weight(.semibold))
                         .frame(width: 38, height: 38)
-                        .liquidGlass(in: Circle(), interactive: true)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
                     if hasDiagnosticAlert {
                         Circle()
                             .fill(GlassTheme.coral)
-                            .frame(width: 9, height: 9)
-                            .overlay { Circle().stroke(Color.white.opacity(0.8), lineWidth: 1.5) }
+                            .frame(width: 8, height: 8)
                             .offset(x: -2, y: 2)
                     }
                 }
@@ -282,44 +283,35 @@ struct ContentView: View {
     }
 
     private var bottomDock: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             ForEach(MainTab.allCases) { tab in
                 Button {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                        selectedTab = tab
-                    }
+                    selectedTab = tab
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 3) {
                         Image(systemName: tab.icon)
-                            .font(.body.weight(.semibold))
+                            .font(.body.weight(.medium))
                         Text(tab.title)
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption2)
                     }
                     .foregroundStyle(selectedTab == tab ? GlassTheme.accent : Color.secondary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .contentShape(Capsule())
-                    .background {
-                        if selectedTab == tab {
-                            Capsule()
-                                .fill(GlassTheme.accent.opacity(0.16))
-                                .overlay { Capsule().stroke(GlassTheme.accent.opacity(0.25), lineWidth: 0.8) }
-                                .matchedGeometryEffect(id: "dockSelection", in: dockNamespace)
-                        }
-                    }
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(6)
-        .liquidGlass(in: Capsule(), tint: GlassTheme.accent, interactive: true)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), interactive: true)
     }
 
     private func pageTitle<Trailing: View>(_ title: String, subtitle: String, @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(alignment: .bottom, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.title2.bold())
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -352,14 +344,14 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 GlassSectionHeader("快捷操作", subtitle: "高频配置一步直达")
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                    quickActionTile("导入订阅", "批量解析节点", "square.and.arrow.down.fill", GlassTheme.accent) { activeSheet = .importSub }
-                    quickActionTile("扫描本机 VPN", "协同现有代理", "antenna.radiowaves.left.and.right", GlassTheme.cyan) { activeSheet = .scanLocal }
-                    quickActionTile("手动添加", "SOCKS5 / HTTP", "server.rack", GlassTheme.violet) { activeSheet = .addNode }
-                    quickActionTile("添加分流", "绑定 App 与节点", "arrow.triangle.branch", GlassTheme.mint) { activeSheet = .addRule }
+                    quickActionTile("导入订阅", "批量解析节点", "square.and.arrow.down", GlassTheme.accent) { activeSheet = .importSub }
+                    quickActionTile("扫描本机 VPN", "协同现有代理", "antenna.radiowaves.left.and.right", GlassTheme.accent) { activeSheet = .scanLocal }
+                    quickActionTile("手动添加", "SOCKS5 / HTTP", "server.rack", GlassTheme.accent) { activeSheet = .addNode }
+                    quickActionTile("添加分流", "绑定 App 与节点", "arrow.triangle.branch", GlassTheme.accent) { activeSheet = .addRule }
                 }
             }
 
-            GlassCard(tint: GlassTheme.accent) {
+            GlassCard {
                 GlassSectionHeader(
                     "默认回退策略",
                     subtitle: "未开启独立规则的应用将按此策略转发",
@@ -375,7 +367,7 @@ struct ContentView: View {
                     "应用分流",
                     subtitle: "\(enabledRulesCount) 个启用 / 共 \(config.rules.count) 条规则",
                     icon: "square.stack.3d.up.fill",
-                    iconColor: .orange
+                    iconColor: .secondary
                 ) {
                     Button("管理") { withAnimation { selectedTab = .rules } }
                         .font(.caption.weight(.semibold))
@@ -396,7 +388,7 @@ struct ContentView: View {
                 }
             }
 
-            GlassCard(tint: GlassTheme.cyan) {
+            GlassCard {
                 GlassSectionHeader(
                     "最近流量",
                     subtitle: logs.isEmpty ? "等待扩展产生拦截记录" : "实时更新 · 点击日志页查看更多",
@@ -422,8 +414,8 @@ struct ContentView: View {
     }
 
     private var heroCard: some View {
-        GlassCard(cornerRadius: 32, padding: 22, tint: statusColor) {
-            VStack(alignment: .leading, spacing: 20) {
+            GlassCard(cornerRadius: 20, padding: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     GlassPill(text: statusBadgeText, color: statusColor, icon: "circle.fill")
                     Spacer()
@@ -433,21 +425,15 @@ struct ContentView: View {
                 }
 
                 HStack(alignment: .center, spacing: 16) {
-                    ZStack {
-                        Circle()
-                            .fill(statusColor.opacity(0.16))
-                            .frame(width: 72, height: 72)
-                        Circle()
-                            .stroke(statusColor.opacity(0.35), lineWidth: 1.2)
-                            .frame(width: 72, height: 72)
-                        Image(systemName: statusIcon)
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundStyle(statusColor)
-                    }
+                    Image(systemName: statusIcon)
+                        .font(.system(size: 30, weight: .regular))
+                        .foregroundStyle(statusColor)
+                        .frame(width: 48, height: 48)
+                        .background(statusColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("应用分流引擎")
-                            .font(.title3.weight(.bold))
+                            .font(.headline)
                         Text(managerStatusText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -458,8 +444,8 @@ struct ContentView: View {
 
                 HStack(spacing: 10) {
                     metricTile("分流应用", "\(enabledRulesCount)/\(config.rules.count)", "app.fill", GlassTheme.accent)
-                    metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.violet)
-                    metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.cyan)
+                    metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.accent)
+                    metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.accent)
                 }
 
                 if !mdmManagers.isEmpty {
@@ -468,7 +454,7 @@ struct ContentView: View {
                             Label("唤醒扩展", systemImage: "bolt.fill")
                                 .frame(maxWidth: .infinity)
                         }
-                        .glassButton(prominent: true, tint: statusColor)
+                        .glassButton(prominent: true, tint: GlassTheme.accent)
 
                         Button { notifyProvider(changedBundleId: "__ping__") } label: {
                             Label("检测内核", systemImage: "waveform.path.ecg")
@@ -501,8 +487,8 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(15)
-            .liquidGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), tint: color, interactive: true)
+            .padding(14)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -519,7 +505,7 @@ struct ContentView: View {
                 .glassButton(prominent: true, tint: GlassTheme.accent)
             }
 
-            GlassCard(tint: GlassTheme.accent) {
+            GlassCard {
                 GlassSectionHeader(
                     "全局默认回退",
                     subtitle: "开关关闭或未配置规则时生效",
@@ -537,7 +523,9 @@ struct ContentView: View {
                 Text("分流规则")
                     .font(.headline)
                 Spacer()
-                GlassPill(text: "\(enabledRulesCount) 个开启", color: GlassTheme.mint)
+                Text("\(enabledRulesCount) 个开启")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 2)
 
@@ -580,7 +568,7 @@ struct ContentView: View {
             }
         )
 
-        return GlassCard(tint: item.enabled ? GlassTheme.accent : nil) {
+        return GlassCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     appBadgeIcon(for: item.bundleId)
@@ -598,7 +586,7 @@ struct ContentView: View {
                         .tint(GlassTheme.accent)
                 }
 
-                Divider().overlay(Color.white.opacity(0.16))
+                Divider().overlay(Color.primary.opacity(0.08))
 
                 HStack(spacing: 10) {
                     Text("出站节点")
@@ -643,7 +631,7 @@ struct ContentView: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(10)
-        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Nodes
@@ -651,10 +639,12 @@ struct ContentView: View {
     private var nodesPage: some View {
         scrollPage {
             pageTitle("代理节点", subtitle: "统一节点池 · TCP 握手延迟测试") {
-                GlassPill(text: "\(config.nodes.count) 个节点", color: GlassTheme.violet, icon: "server.rack")
+                Text("\(config.nodes.count) 个")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
 
-            GlassCard(tint: GlassTheme.violet) {
+            GlassCard {
                 VStack(spacing: 14) {
                     HStack(spacing: 10) {
                         Image(systemName: "magnifyingglass")
@@ -677,7 +667,7 @@ struct ContentView: View {
                             Label("导入订阅", systemImage: "square.and.arrow.down")
                                 .frame(maxWidth: .infinity)
                         }
-                        .glassButton(prominent: true, tint: GlassTheme.violet)
+                        .glassButton(prominent: true)
 
                         Button { runLatencyTests() } label: {
                             HStack(spacing: 6) {
@@ -725,11 +715,14 @@ struct ContentView: View {
     }
 
     private func nodeCard(_ node: ProxyNode) -> some View {
-        let color = protocolColor(node.protocolType)
         let isDefault = config.defaultNodeId == node.id
-        return GlassCard(cornerRadius: 24, padding: 16, tint: isDefault ? GlassTheme.mint : nil) {
+        return GlassCard(cornerRadius: 18, padding: 14) {
             HStack(spacing: 12) {
-                GlassIconBadge(icon: protocolIcon(node.protocolType), color: color, size: 44)
+                Image(systemName: protocolIcon(node.protocolType))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 36)
+                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 7) {
@@ -737,14 +730,16 @@ struct ContentView: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         if isDefault {
-                            GlassPill(text: "默认", color: GlassTheme.mint)
+                            GlassPill(text: "默认", color: GlassTheme.accent)
                         }
                     }
                     Text("\(node.host):\(node.port)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    GlassPill(text: node.protocolType, color: color)
+                    Text(node.protocolType)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer(minLength: 6)
@@ -759,9 +754,8 @@ struct ContentView: View {
                         Button { setDefaultNode(node) } label: {
                             Image(systemName: isDefault ? "star.fill" : "star")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(isDefault ? Color.yellow : Color.secondary)
+                                .foregroundStyle(isDefault ? GlassTheme.accent : Color.secondary)
                                 .frame(width: 28, height: 28)
-                                .background(Color.white.opacity(0.07), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("设为默认回退")
@@ -771,7 +765,6 @@ struct ContentView: View {
                                 .font(.caption)
                                 .foregroundStyle(GlassTheme.coral)
                                 .frame(width: 28, height: 28)
-                                .background(GlassTheme.coral.opacity(0.10), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("删除节点")
@@ -795,7 +788,7 @@ struct ContentView: View {
                         Image(systemName: "trash")
                             .font(.subheadline.weight(.semibold))
                             .frame(width: 38, height: 38)
-                            .liquidGlass(in: Circle(), tint: GlassTheme.coral, interactive: true)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空日志")
@@ -804,8 +797,8 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 metricTile("全部记录", "\(logs.count)", "list.bullet", GlassTheme.accent)
-                metricTile("代理转发", "\(proxyLogCount)", "arrow.up.forward.app", GlassTheme.violet)
-                metricTile("直连 / 系统", "\(max(0, logs.count - proxyLogCount))", "network", GlassTheme.mint)
+                metricTile("代理转发", "\(proxyLogCount)", "arrow.up.forward.app", GlassTheme.accent)
+                metricTile("直连 / 系统", "\(max(0, logs.count - proxyLogCount))", "network", GlassTheme.accent)
             }
 
             GlassSegmentedControl(
@@ -875,7 +868,7 @@ struct ContentView: View {
             }
         }
         .padding(compact ? 10 : 0)
-        .background(compact ? Color.white.opacity(0.05) : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(compact ? Color(uiColor: .secondarySystemFill) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Diagnostics Sheet
@@ -883,7 +876,7 @@ struct ContentView: View {
     private var diagnosticsSheet: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 18) {
                         GlassSheetHeader(
@@ -920,7 +913,7 @@ struct ContentView: View {
                                 .tint(GlassTheme.accent)
                                 .onChange(of: config.rejectQUIC443) { _, _ in persistAndNotify(changedBundleId: nil) }
 
-                                Divider().overlay(Color.white.opacity(0.15))
+                                Divider().overlay(Color.primary.opacity(0.08))
 
                                 Button {
                                     activeSheet = nil
@@ -948,7 +941,6 @@ struct ContentView: View {
             }
             .navigationTitle("诊断与高级设置")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     GlassCloseButton { activeSheet = nil }
@@ -1008,7 +1000,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, compact ? 11 : 14)
             .padding(.vertical, compact ? 8 : 11)
-            .liquidGlass(in: Capsule(), tint: GlassTheme.accent, interactive: true)
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1017,23 +1009,19 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(color)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
                 Text(title)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             Text(value)
                 .font(.title3.bold().monospacedDigit())
-                .foregroundStyle(color)
+                .foregroundStyle(.primary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(color.opacity(0.16), lineWidth: 0.7)
-        }
+            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func nodeDisplayName(for id: String) -> String {
@@ -1118,18 +1106,6 @@ struct ContentView: View {
         case "VLESS", "VMESS": return "bolt.horizontal.circle.fill"
         case "TROJAN": return "lock.shield.fill"
         default: return "server.rack"
-        }
-    }
-
-    private func protocolColor(_ proto: String) -> Color {
-        switch proto.uppercased() {
-        case "VLESS": return .purple
-        case "TROJAN": return .orange
-        case "VMESS": return .blue
-        case "HY2": return .pink
-        case "SS": return .teal
-        case "SOCKS5": return GlassTheme.cyan
-        default: return .indigo
         }
     }
 
