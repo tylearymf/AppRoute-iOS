@@ -140,6 +140,27 @@ static NSArray *ARE_RuleArraysFromManager(id manager) {
     return candidates;
 }
 
+/// iOS may return nil for `appRules` KVC and `_appRules` ivar while still printing the full
+/// `appRules = ( { matchSigningIdentifier = ... } )` dump inside `-[NEAppProxyProviderManager description]`.
+/// Parse every `matchSigningIdentifier = xxx` token from that text block.
+static NSArray<NSString *> *ARE_SigningIdentifiersInDescriptionText(NSString *desc) {
+    if (![desc isKindOfClass:[NSString class]] || desc.length == 0) return @[];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"matchSigningIdentifier\\s*=\\s*\"?([A-Za-z0-9._-]+)\"?" options:0 error:nil];
+    if (!re) return @[];
+    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:desc options:0 range:NSMakeRange(0, desc.length)];
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSTextCheckingResult *m in matches) {
+        if ([m numberOfRanges] < 2) continue;
+        NSString *ident = [desc substringWithRange:[m rangeAtIndex:1]];
+        NSString *lower = ident.lowercaseString;
+        if (ident.length == 0 || [seen containsObject:lower]) continue;
+        [seen addObject:lower];
+        [ids addObject:ident];
+    }
+    return ids;
+}
+
 NSArray<NSString *> *AppRouteExtractVPNBoundIdentifiers(NSArray *managers) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -154,6 +175,15 @@ NSArray<NSString *> *AppRouteExtractVPNBoundIdentifiers(NSArray *managers) {
                 [seen addObject:lower];
                 [out addObject:ident];
             }
+        }
+        // Fallback when runtime KVC/ivar fields are hidden by the OS
+        NSString *desc = nil;
+        @try { desc = [manager description]; } @catch (__unused NSException *e) { desc = nil; }
+        for (NSString *ident in ARE_SigningIdentifiersInDescriptionText(desc)) {
+            NSString *lower = ident.lowercaseString;
+            if ([seen containsObject:lower]) continue;
+            [seen addObject:lower];
+            [out addObject:ident];
         }
     }
     return out;
@@ -211,9 +241,13 @@ NSString *AppRouteRuntimeDiagnostics(NSArray *managers) {
         [lines appendString:([manager respondsToSelector:NSSelectorFromString(@"appRules")] ? @"YES\n" : @"NO\n")];
         id kvcVal = ARE_SafeKVC(manager, @"appRules");
         NSArray *kvcArr = ARE_AsArray(kvcVal);
-        [lines appendFormat:@"appRules KVC raw class: %@, normalized count: %lu\n\n",
+        [lines appendFormat:@"appRules KVC raw class: %@, normalized count: %lu\n",
             kvcVal ? NSStringFromClass(object_getClass(kvcVal)) : @"nil",
             (unsigned long)(kvcArr ? kvcArr.count : 0)];
+        NSArray<NSString *> *descIDs = ARE_SigningIdentifiersInDescriptionText([manager description]);
+        [lines appendFormat:@"description parsed count: %lu -> %@\n\n",
+            (unsigned long)descIDs.count,
+            [descIDs componentsJoinedByString:@", "]];
     }
     return lines.length ? lines : @"无管理器实例";
 }
