@@ -1080,7 +1080,12 @@ struct ContentView: View {
             "com.twitter.twitter": "X (Twitter)",
             "com.reddit.reddit": "Reddit",
             "ph.telegra.telegraph": "Telegram",
-            "com.google.ios.youtube": "YouTube"
+            "com.google.ios.youtube": "YouTube",
+            "com.apple.mobilesafari": "Safari浏览器",
+            "com.apple.webapp": "Web",
+            "com.google.chrome.ios": "Chrome",
+            "com.google.antigravity": "Antigravity",
+            "com.google.one": "Google One"
         ]
         return map[bundleId.lowercased()]
     }
