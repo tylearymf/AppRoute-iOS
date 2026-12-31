@@ -347,8 +347,10 @@ func testHTTPProxyGoogle(ctx context.Context, host string, port int, timeout tim
 	if strings.Contains(statusLine, " 407 ") {
 		return true, true, false, -1
 	}
+	// Only 200 means a real HTTP CONNECT proxy. Responses like 405 Method Not Allowed
+	// or 404 indicate a local HTTP API/control server (e.g. external-controller), not a forward proxy.
 	if !strings.Contains(statusLine, " 200 ") {
-		return true, false, false, -1
+		return false, false, false, -1
 	}
 
 	bconn := &bufferedConn{Conn: conn, r: br}

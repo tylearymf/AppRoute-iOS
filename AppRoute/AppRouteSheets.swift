@@ -607,7 +607,7 @@ struct ScanLocalVPNSheet: View {
                                         Text("其他开放端口（非代理协议）")
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
-                                        Text("\(otherOpenPorts.count) 个端口未通过 SOCKS5/HTTP 握手，不能当作代理用")
+                                        Text("\(otherOpenPorts.count) 个端口不支持 HTTP CONNECT / SOCKS5 代理（含返回 405 的内部 API 端口，不能转发流量）")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
