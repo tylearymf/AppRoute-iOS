@@ -163,6 +163,15 @@ final class AppProxyProvider: NEAppProxyProvider {
             return
         }
         if msg == "__master_off__" {
+            // Force standby direct mode in memory even if shared-file read raced with the UI write.
+            lock.lock()
+            config.isEnabled = false
+            lastCoreSignature = ""
+            lock.unlock()
+            if ApproutecoreIsRunning() {
+                var stopErr: NSError?
+                ApproutecoreStop(&stopErr)
+            }
             let closed = closeAllFlows()
             AppRouteStore.shared.appendLog(
                 FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STANDBY", status: "总开关已关闭，停止核心并断开 \(closed) 条连接")

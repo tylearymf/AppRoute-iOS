@@ -554,19 +554,21 @@ struct ContentView: View {
                         .accessibilityLabel("AppRoute 总开关")
                 }
 
-                if !config.isEnabled && systemOnDemandEnabled {
+                if !config.isEnabled {
                     HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle.fill")
+                        Image(systemName: "info.circle")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.secondary)
                             .padding(.top, 1)
-                        Text("检测到系统「按需连接」仍开启（受 MDM 锁定）。当前已停止代理并改为直连透传；如需彻底放行流量（例如改用其他 VPN），请到「设置 → VPN → AppRoute」关闭一次按需连接，之后仅用上方总开关即可一键启停。")
+                        Text(systemOnDemandEnabled
+                            ? "当前为待机直连：代理核心已停止，绑定 App 直接上网；系统按需连接保持开启以按需唤醒扩展。如需彻底退出 VPN 改用其他 VPN，请到系统「设置 → VPN」手动断开 AppRoute。"
+                            : "当前已关闭分流：系统按需连接未开启，绑定 App 走系统默认网络。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(10)
-                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 HStack(spacing: 10) {
@@ -1217,7 +1219,7 @@ struct ContentView: View {
                         GlassCard {
                             VStack(spacing: 14) {
                                 diagnosticRow(label: "AppRoute 总开关", value: config.isEnabled ? "已开启 ✅" : "已关闭")
-                                diagnosticRow(label: "系统按需连接 (On-Demand)", value: systemOnDemandEnabled ? "已开启" : "已关闭", isAlert: !config.isEnabled && systemOnDemandEnabled)
+                                diagnosticRow(label: "系统按需连接 (On-Demand)", value: systemOnDemandEnabled ? "已开启" : "已关闭")
                                 diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
                                 diagnosticRow(label: "App Group 共享", value: appGroupOK ? "正常 ✅" : "失败 ❌", isAlert: !appGroupOK)
                                 diagnosticRow(label: "当前 App Group", value: AppRouteConstants.appGroupId, isMono: true)
@@ -1400,10 +1402,10 @@ struct ContentView: View {
             if mdmManagers.isEmpty {
                 return "已关闭 · 待安装 MDM 描述文件"
             }
-            if vpnStatus == .connected && systemOnDemandEnabled {
-                return "已关闭 · 扩展处于纯直连透传待机"
+            if vpnStatus == .connected {
+                return "已关闭 · 待机直连中（绑定 App 直接上网）"
             }
-            return "已关闭 · 应用走系统默认网络"
+            return systemOnDemandEnabled ? "已关闭 · 待机直连（按需唤醒扩展）" : "已关闭 · 应用走系统默认网络"
         }
         return managerStatusText
     }
@@ -1717,56 +1719,25 @@ struct ContentView: View {
                 }
             }
         } else {
-            let stopTunnelAndDisableOnDemand: () -> Void = {
-                manager.loadFromPreferences { _ in
-                    DispatchQueue.main.async {
-                        if manager.isOnDemandEnabled {
-                            manager.isOnDemandEnabled = false
-                            manager.saveToPreferences { saveErr in
-                                DispatchQueue.main.async {
-                                    manager.connection.stopVPNTunnel()
-                                    if saveErr == nil {
-                                        systemOnDemandEnabled = false
-                                        showToast("总开关已关闭，已停止 VPN 与按需连接")
-                                    } else {
-                                        manager.loadFromPreferences { _ in
-                                            DispatchQueue.main.async {
-                                                systemOnDemandEnabled = manager.isOnDemandEnabled
-                                                if systemOnDemandEnabled {
-                                                    showToast("总开关已关闭，已切为直连透传")
-                                                } else {
-                                                    showToast("总开关已关闭，已停止应用分流")
-                                                }
-                                            }
-                                        }
-                                    }
-                                    isTogglingMaster = false
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                        refreshAll()
-                                    }
-                                }
-                            }
-                        } else {
-                            systemOnDemandEnabled = false
-                            manager.connection.stopVPNTunnel()
-                            showToast("总开关已关闭，已停止应用分流")
-                            isTogglingMaster = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                refreshAll()
-                            }
-                        }
+            // Standby direct mode: keep VPN tunnel & system On-Demand untouched so iOS never
+            // strands matched apps between an MDM-locked VPN config and a stopped tunnel.
+            manager.loadFromPreferences { _ in
+                DispatchQueue.main.async {
+                    systemOnDemandEnabled = manager.isOnDemandEnabled
+                    if manager.connection.status == .connected,
+                       let session = manager.connection as? NETunnelProviderSession {
+                        try? session.sendProviderMessage(Data("__master_off__".utf8)) { _ in }
+                    }
+                    if appGroupOK {
+                        showToast("总开关已关闭，已进入待机直连（绑定 App 直接上网）")
+                    } else {
+                        showToast("已通知扩展进入直连待机，但共享存储写入失败，请检查 App Group")
+                    }
+                    isTogglingMaster = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        refreshAll()
                     }
                 }
-            }
-
-            if manager.connection.status == .connected,
-               let session = manager.connection as? NETunnelProviderSession {
-                try? session.sendProviderMessage(Data("__master_off__".utf8)) { _ in }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    stopTunnelAndDisableOnDemand()
-                }
-            } else {
-                stopTunnelAndDisableOnDemand()
             }
         }
     }

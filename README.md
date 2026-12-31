@@ -12,7 +12,7 @@
 
 - **按应用（Bundle ID）独立分流与三模式切换**：为每个 App 单独指定出站节点，并独立选择 **直连（`DIRECT`）**、**规则分流（`RULE`）** 或 **全部代理（`GLOBAL`）**；支持配置全局 **默认回退策略**。
 - **内置小火箭分流规则集（`.conf`）**：离线内置 `sr_top500_whitelist` 白名单与 `GEOIP,CN`，支持在线一键同步常用规则、导入自定义 Shadowrocket / Surge `.conf` 链接/文件/文本，并自动展开远程 `RULE-SET`。
-- **AppRoute 总开关与待机直连透传**：全新安装默认关闭总开关，开启后才启动 `sing-box` 并接管分流；关闭时停止核心并释放连接（即使 MDM 锁定了系统按需连接也会切为纯直连透传），方便与其他 VPN 切换共存。
+- **AppRoute 总开关与待机直连透传**：全新安装默认关闭总开关，开启后才启动 `sing-box` 并接管分流；关闭时进入**待机直连**——停止 `sing-box` 核心并断开旧连接，保持 VPN 隧道与系统按需连接原样，由扩展对绑定 App 做纯直连透传，避免因 MDM 锁定按需连接导致关闭后断网。如需彻底退出 VPN 改用其他 VPN，可在 iPhone「设置 → VPN」中手动断开 AppRoute。
 - **内嵌 `sing-box` 核心与 TCP/UDP 转发**：通过 `gomobile` 将 `sing-box`（v1.11）静态编译为 `AppRouteCore.xcframework`，启用 30MB 内存软上限与严格 GC 以稳定运行在 iOS NetworkExtension 50MB 内存限制内；支持 TCP 与 SOCKS5 UDP Associate 转发，默认拦截 UDP 443（使 QUIC 回退到 TCP 走代理）。
 - **多协议、多订阅与健康管理**：支持 Clash YAML、Base64 订阅及单条/批量分享链接（`VLESS`、`Trojan`、`VMess`、`Shadowsocks`、`Hysteria2`、`SOCKS5`、`HTTP`），支持手动添加 SOCKS5 / HTTP 节点与一键 TCP 握手测速；支持多订阅独立更新、`subscription-userinfo` 套餐用量与到期提醒、伪节点过滤、端点去重、前台 24 小时自动刷新及节点数异常暴跌保护确认。
 - **本机 VPN 端口扫描协同**：支持扫描 `127.0.0.1` 的 `1~65535` 端口（自动跳过内嵌 `10808` 端口）并实测 Google `generate_204` 连通性，一键添加本机已有 VPN 代理端口并设为默认回退节点。
@@ -279,7 +279,7 @@ AppRoute-iOS/
 - **App Group 共享失败 ❌**：确认主 App 与扩展的描述文件使用显式 App ID 且绑定了同一个 App Group ID；若直接重签公版 IPA 失败，请通过 GitHub Actions `Run workflow` 填入你的 `main_bundle_id` / `proxy_bundle_id` / `app_group_id` 现编一份匹配的 IPA（或本地先运行 `python3 scripts/sync-config.py` 再编译）。
 - **概览页显示「待配置 MDM」**：说明设备尚未通过 MDM 下发 Per-App VPN Profile，或 Profile 中的 `Identifier`（`VPNSubType`）/ `Provider Bundle Identifier` 与第 3 步自检页显示的真实 Bundle ID 不一致。
 - **看不到「唤醒扩展 / 检测内核」按钮，或所有流量都走直连**：请先打开概览页主卡片上的 **「AppRoute 总开关」**（全新安装默认关闭），并确认对应 App 规则已开启且选定了代理节点。
-- **关闭总开关后出现“系统按需连接仍开启”橙色提示**：说明 MDM 中开启了 `On-Demand`。此时 App 已停止代理并切为纯直连透传；如需彻底放行流量以便使用其他 VPN，前往 iPhone **设置 → VPN → AppRoute** 关闭一次“按需连接”，或在 ManageEngine 策略中关闭 On-Demand 后重新下发即可。
+- **关闭总开关后绑定 App 走直连但仍挂着 VPN 图标**：这是设计的“待机直连”模式——`sing-box` 核心已停止、扩展只做直连透传，系统按需连接保持原样以保证随时切回代理不断网。如需让 AppRoute 完全断开 VPN（例如改用其他全局 VPN），前往 iPhone **设置 → VPN** 手动关闭 AppRoute 连接与“按需连接”即可。
 - **目标 App 流量未被拦截**：确认该 App 已在 ManageEngine 中通过 **Distribute Apps** 转为受管应用（安装/接管时点了「管理」），且在 Per-App VPN 策略中已勾选关联该 App。
 - **Safari 只有部分网站走代理或完全不走代理**：Safari 为系统内置应用，无法在 App Repository 中关联，仅对 ManageEngine Per-App VPN 策略里 **`Safari Domains`** 中列出的域名生效。
 - **部分 App 偶发绕过代理**：点击概览页右上角滑块进入 **「诊断与高级设置」**，确保 **「拦截 UDP 443」** 保持开启（默认开启），强制 HTTP/3 / QUIC 回退到 TCP 走代理。
