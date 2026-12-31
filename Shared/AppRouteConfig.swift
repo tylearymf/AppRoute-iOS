@@ -707,6 +707,37 @@ public final class AppRouteStore {
         }
     }
 
+    /// Removes locally persisted config/logs/traffic/rules/observed-app caches from the App Group
+    /// container and writes a fresh default config. Never touches MDM profiles or system appRules.
+    public func clearAllLocalData() -> Bool {
+        ioLock.lock()
+        if let dir = containerURL() {
+            let names = [
+                AppRouteConstants.configFileName,
+                AppRouteConstants.logFileName,
+                AppRouteConstants.trafficUsageFileName,
+                AppRouteConstants.compiledRulesFileName,
+                AppRouteConstants.observedTunnelAppsFileName
+            ]
+            let fm = FileManager.default
+            for name in names {
+                let url = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+        logBufferLock.lock()
+        pendingLogs.removeAll()
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        logBufferLock.unlock()
+        lastWriteErrorMessage = nil
+        ioLock.unlock()
+
+        return saveConfig(AppRouteConfig.defaultConfig())
+    }
+
     public func loadLogs() -> [FlowLogEntry] {
         ioLock.lock(); defer { ioLock.unlock() }
         return loadLogsUnlocked()

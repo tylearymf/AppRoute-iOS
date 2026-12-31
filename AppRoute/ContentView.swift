@@ -96,6 +96,7 @@ struct ContentView: View {
     // Self-check states
     @State private var appGroupOK = false
     @State private var configWriteErrorText = "无"
+    @State private var showClearLocalDataAlert = false
     @State private var appexPresent = false
     @State private var appexBundleId = "-"
     @State private var appexProvisionAppId = "-"
@@ -1544,6 +1545,22 @@ struct ContentView: View {
                                         .frame(maxWidth: .infinity)
                                 }
                                 .glassButton(prominent: true, tint: GlassTheme.accent)
+
+                                Divider().overlay(Color.primary.opacity(0.08))
+
+                                Button(role: .destructive) {
+                                    showClearLocalDataAlert = true
+                                } label: {
+                                    Label("清空本地配置与缓存", systemImage: "trash.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .glassButton(prominent: false, tint: .red)
+                                Text("用于彻底清掉共享容器里残留的旧订阅、节点与规则记录（删除 App 不会自动清除 App Group 目录）。不会改动 MDM 描述文件与系统绑定。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -1564,6 +1581,30 @@ struct ContentView: View {
             }
         }
         .presentationDragIndicator(.visible)
+        .alert("清空本地所有配置与缓存？", isPresented: $showClearLocalDataAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空并恢复默认", role: .destructive) {
+                clearAllLocalDataConfirmed()
+            }
+        } message: {
+            Text("将删除共享容器中的订阅、节点、分流覆盖、日志与流量统计，并让隧道进入待机直连。MDM 下发的 VPN 描述文件和绑定 App 不会被删除。")
+        }
+    }
+
+    private func clearAllLocalDataConfirmed() {
+        if let session = mdmManagers.first?.connection as? NETunnelProviderSession,
+           mdmManagers.first?.connection.status == .connected {
+            try? session.sendProviderMessage(Data("__master_off__".utf8)) { _ in }
+        }
+        let ok = AppRouteStore.shared.clearAllLocalData()
+        config = AppRouteStore.shared.loadConfig()
+        observedTunnelAppIDs = []
+        logs = []
+        trafficUsage = []
+        configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
+        appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
+        refreshAll()
+        showToast(ok ? "已清空本地数据，恢复出厂默认状态" : "已清理文件，但写入默认配置失败，请检查 App Group")
     }
 
     private func diagnosticRow(label: String, value: String, isMono: Bool = false, isAlert: Bool = false) -> some View {

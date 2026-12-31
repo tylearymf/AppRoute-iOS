@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +18,11 @@ import (
 
 // ScannedPortResult represents a discovered local TCP port and its proxy/Google probe result.
 type ScannedPortResult struct {
+	Host             string `json:"host"`             // probed IP address, e.g. "127.0.0.1" or Wi-Fi IP
 	Port             int    `json:"port"`
 	Protocol         string `json:"protocol"`         // "SOCKS5/HTTP", "SOCKS5", "HTTP", "TCP"
 	RecommendedProto string `json:"recommendedProto"` // "SOCKS5", "HTTP", ""
+	IsProxy          bool   `json:"isProxy"`          // true when SOCKS5/HTTP protocol handshake succeeded even if Google failed
 	GoogleOK         bool   `json:"googleOK"`
 	AuthRequired     bool   `json:"authRequired"`
 	LatencyMs        int    `json:"latencyMs"`
@@ -130,7 +133,7 @@ scanLoop:
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			}
-			r := probePortForVPN(ctx, p, probeTimeout)
+			r := probePortForVPN(ctx, "127.0.0.1", p, probeTimeout)
 			resMu.Lock()
 			results = append(results, r)
 			resMu.Unlock()
@@ -158,15 +161,21 @@ scanLoop:
 	return string(out), nil
 }
 
-func probePortForVPN(ctx context.Context, port int, timeout time.Duration) ScannedPortResult {
-	sIsProxy, sAuth, sOK, sMs := testSocks5Google(ctx, port, timeout)
-	hIsProxy, hAuth, hOK, hMs := testHTTPProxyGoogle(ctx, port, timeout)
+func probePortForVPN(ctx context.Context, host string, port int, timeout time.Duration) ScannedPortResult {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	sIsProxy, sAuth, sOK, sMs := testSocks5Google(ctx, host, port, timeout)
+	hIsProxy, hAuth, hOK, hMs := testHTTPProxyGoogle(ctx, host, port, timeout)
 
 	res := ScannedPortResult{
+		Host:      host,
 		Port:      port,
 		Protocol:  "TCP",
+		IsProxy:   sIsProxy || hIsProxy,
 		LatencyMs: -1,
-		Detail:    "普通开放端口",
+		Detail:    "普通开放端口（非 HTTP/SOCKS 代理协议）",
 	}
 
 	switch {
@@ -204,7 +213,7 @@ func probePortForVPN(ctx context.Context, port int, timeout time.Duration) Scann
 			res.Protocol = "HTTP"
 			res.RecommendedProto = "HTTP"
 		}
-		res.Detail = "检测到代理端口（需要用户名/密码认证）"
+		res.Detail = "确认是代理端口（需要用户名/密码认证），填入账号密码后即可使用"
 	case sIsProxy || hIsProxy:
 		if sIsProxy && hIsProxy {
 			res.Protocol = "SOCKS5/HTTP"
@@ -216,7 +225,7 @@ func probePortForVPN(ctx context.Context, port int, timeout time.Duration) Scann
 			res.Protocol = "HTTP"
 			res.RecommendedProto = "HTTP"
 		}
-		res.Detail = "检测到代理端口，但未测通 Google"
+		res.Detail = "确认是代理协议端口，但未测通 Google（常见原因：对方客户端分流规则对 google.com 直连/拦截，或对方当前节点异常；仍可添加后实测）"
 	}
 
 	return res
@@ -231,9 +240,9 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
-func testSocks5Google(ctx context.Context, port int, timeout time.Duration) (isProxy bool, authReq bool, googleOK bool, latencyMs int) {
+func testSocks5Google(ctx context.Context, host string, port int, timeout time.Duration) (isProxy bool, authReq bool, googleOK bool, latencyMs int) {
 	dialer := net.Dialer{Timeout: 600 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false, false, false, -1
 	}
@@ -304,9 +313,9 @@ func testSocks5Google(ctx context.Context, port int, timeout time.Duration) (isP
 	return true, false, false, -1
 }
 
-func testHTTPProxyGoogle(ctx context.Context, port int, timeout time.Duration) (isProxy bool, authReq bool, googleOK bool, latencyMs int) {
+func testHTTPProxyGoogle(ctx context.Context, host string, port int, timeout time.Duration) (isProxy bool, authReq bool, googleOK bool, latencyMs int) {
 	dialer := net.Dialer{Timeout: 600 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false, false, false, -1
 	}
@@ -378,4 +387,131 @@ func checkGoogleGenerate204OverTLS(ctx context.Context, rawConn net.Conn, timeou
 			strings.Contains(statusLine, " 200 ") ||
 			strings.Contains(statusLine, " 301 ") ||
 			strings.Contains(statusLine, " 302 "))
+}
+
+// ProbeProxyPort probes a single host:port immediately (useful when the user knows the local proxy port
+// exposed by a TUN-mode VPN client) and returns one ScannedPortResult JSON object.
+func ProbeProxyPort(host string, port int, probeTimeoutMs int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("端口需在 1~65535 之间")
+	}
+	if probeTimeoutMs <= 0 {
+		probeTimeoutMs = 3500
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(probeTimeoutMs*3)*time.Millisecond)
+	defer cancel()
+	res := probePortForVPN(ctx, host, port, time.Duration(probeTimeoutMs)*time.Millisecond)
+	data, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ScanTUNCandidatePorts scans common HTTP/SOCKS proxy ports on local non-loopback IPv4 interfaces
+// (Wi-Fi IP, where proxy-sharing servers may bind instead of loopback) and common TUN gateway IPs
+// such as 198.18.0.1. Only ports confirmed to speak SOCKS5/HTTP are returned.
+func ScanTUNCandidatePorts(excludePort int, probeTimeoutMs int) (string, error) {
+	if probeTimeoutMs <= 0 {
+		probeTimeoutMs = 2500
+	}
+	hostSet := make(map[string]bool)
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil || ip.IsLoopback() {
+					continue
+				}
+				if ip4 := ip.To4(); ip4 != nil {
+					hostSet[ip4.String()] = true
+				}
+			}
+		}
+	}
+	// Common TUN fake-ip gateway addresses used by proxy clients
+	for _, gw := range []string{"198.18.0.1", "172.19.0.1"} {
+		hostSet[gw] = true
+	}
+
+	hosts := make([]string, 0, len(hostSet))
+	for h := range hostSet {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+
+	commonPorts := []int{1080, 1081, 1082, 1086, 1087, 6152, 7890, 7891, 7897, 8001, 8080, 8081, 8118, 8888, 8889, 10808, 10809}
+	type hp struct {
+		host string
+		port int
+	}
+	var targets []hp
+	for _, h := range hosts {
+		for _, p := range commonPorts {
+			if p == excludePort {
+				continue
+			}
+			targets = append(targets, hp{host: h, port: p})
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(probeTimeoutMs*8)*time.Millisecond)
+	defer cancel()
+	probeTimeout := time.Duration(probeTimeoutMs) * time.Millisecond
+
+	results := make([]ScannedPortResult, 0)
+	var mu sync.Mutex
+	sem := make(chan struct{}, 24)
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		wg.Add(1)
+		go func(item hp) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				return
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			}
+			r := probePortForVPN(ctx, item.host, item.port, probeTimeout)
+			if r.IsProxy {
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
+			}
+		}(t)
+	}
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].GoogleOK != results[j].GoogleOK {
+			return results[i].GoogleOK
+		}
+		if results[i].Host != results[j].Host {
+			return results[i].Host < results[j].Host
+		}
+		return results[i].Port < results[j].Port
+	})
+	out, err := json.Marshal(results)
+	if err != nil {
+		return "[]", err
+	}
+	return string(out), nil
 }

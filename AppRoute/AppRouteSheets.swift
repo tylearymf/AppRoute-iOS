@@ -366,20 +366,26 @@ struct ImportSubscriptionSheet: View {
 // MARK: - Full-Port Local VPN Scanner Sheet
 
 private struct ScannedLocalPort: Codable, Identifiable {
+    let host: String?
     let port: Int
     let protocolType: String
     let recommendedProto: String
+    let isProxy: Bool?
     let googleOK: Bool
     let authRequired: Bool
     let latencyMs: Int
     let detail: String
 
-    var id: Int { port }
+    var resolvedHost: String { (host?.isEmpty == false) ? host! : "127.0.0.1" }
+    var confirmedProxy: Bool { googleOK || (isProxy ?? false) || recommendedProto == "SOCKS5" || recommendedProto == "HTTP" }
+    var id: String { "\(resolvedHost):\(port)" }
 
     enum CodingKeys: String, CodingKey {
+        case host
         case port
         case protocolType = "protocol"
         case recommendedProto
+        case isProxy
         case googleOK
         case authRequired
         case latencyMs
@@ -390,18 +396,30 @@ private struct ScannedLocalPort: Codable, Identifiable {
 struct ScanLocalVPNSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isScanning = false
+    @State private var isScanningLAN = false
     @State private var scannedOnce = false
     @State private var allResults: [ScannedLocalPort] = []
     @State private var showOtherOpenPorts = false
+    @State private var showTUNGuide = false
     @State private var errorMsg: String?
+    @State private var manualHost = "127.0.0.1"
+    @State private var manualPort = "1080"
+    @State private var isProbingManual = false
+    @State private var manualProbeMsg: String?
+    @State private var authItem: ScannedLocalPort?
     let onSelect: (ProxyNode, Bool) -> Void
 
     private var verifiedVPNPorts: [ScannedLocalPort] {
         allResults.filter(\.googleOK)
     }
 
+    /// Confirmed SOCKS5/HTTP ports that either need credentials or failed Google 204.
+    private var proxyPortsWithoutGoogle: [ScannedLocalPort] {
+        allResults.filter { $0.confirmedProxy && !$0.googleOK }
+    }
+
     private var otherOpenPorts: [ScannedLocalPort] {
-        allResults.filter { !$0.googleOK }
+        allResults.filter { !$0.googleOK && !$0.confirmedProxy }
     }
 
     var body: some View {
@@ -413,9 +431,11 @@ struct ScanLocalVPNSheet: View {
                     GlassSheetHeader(
                         icon: "antenna.radiowaves.left.and.right",
                         title: "发现本机 VPN 端口",
-                        message: "扫描 127.0.0.1 的 1~65535 端口，并实测 Google 204 连通性。",
+                        message: "扫描回环端口与局域网/TUN 网关代理端口，也可指定端口直接探测。",
                         tint: GlassTheme.accent
                     )
+
+                    tunGuideCard
 
                     GlassCard {
                         VStack(spacing: 14) {
@@ -423,7 +443,7 @@ struct ScanLocalVPNSheet: View {
                                 HStack(spacing: 12) {
                                     ProgressView()
                                         .tint(GlassTheme.accent)
-                                    Text("正在深度扫描并验证连通性…")
+                                    Text("正在扫描 127.0.0.1 全部 1~65535 端口…")
                                         .font(.subheadline.weight(.medium))
                                     Spacer()
                                     Button("取消", role: .destructive) { ApproutecoreCancelLocalScan() }
@@ -437,10 +457,57 @@ struct ScanLocalVPNSheet: View {
                                 .glassButton(prominent: true, tint: GlassTheme.accent)
                             }
 
-                            Text("自动跳过 AppRoute 内嵌端口 10808；仅 SOCKS5/HTTP 且实测可访问 Google generate_204 的端口才会列入「可用 VPN 端口」。")
+                            Button { scanLANAndTUNPorts() } label: {
+                                HStack(spacing: 6) {
+                                    if isScanningLAN { ProgressView().controlSize(.small) }
+                                    Label(isScanningLAN ? "正在探测局域网/网关…" : "探测局域网 / TUN 网关常见代理端口", systemImage: "network")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .glassButton(prominent: false, tint: GlassTheme.cyan)
+                            .disabled(isScanningLAN)
+
+                            Text("自动跳过 AppRoute 内嵌端口 10808。凡确认是 SOCKS5/HTTP 协议的端口（即使 Google 未通或需认证）也会单独列出供手动添加。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("知道对方代理端口？直接探测")
+                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 8) {
+                                TextField("IP（默认 127.0.0.1）", text: $manualHost)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .font(.caption.monospaced())
+                                    .textFieldStyle(.roundedBorder)
+                                TextField("端口", text: $manualPort)
+                                    .keyboardType(.numberPad)
+                                    .font(.caption.monospaced())
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 78)
+                            }
+                            Button { probeManualPort() } label: {
+                                HStack(spacing: 6) {
+                                    if isProbingManual { ProgressView().controlSize(.small) }
+                                    Text(isProbingManual ? "探测中…" : "立即探测该端口")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .glassButton(prominent: true, tint: GlassTheme.accent)
+                            .disabled(isProbingManual)
+                            if let manualProbeMsg {
+                                Text(manualProbeMsg)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
 
@@ -471,9 +538,9 @@ struct ScanLocalVPNSheet: View {
                             GlassCard {
                                 GlassEmptyState(
                                     icon: "network.slash",
-                                    title: scannedOnce ? "未发现可用本地代理端口" : "准备开始扫描",
+                                    title: scannedOnce ? "暂无已测通 Google 的端口" : "准备开始扫描",
                                     message: scannedOnce
-                                        ? "当前 VPN 可能是纯 TUN 虚拟网卡模式（未开放本地端口），或当前节点无法访问 Google。"
+                                        ? "纯 TUN 模式本身不监听本地代理端口。请展开上方「纯 TUN 模式协同指南」开启对方的代理共享端口，或查看下方「检测到的代理端口」里是否有需认证/被规则拦截的端口。"
                                         : "请先开启需要协同使用的 VPN 客户端，再点击上方扫描。",
                                     color: GlassTheme.accent
                                 )
@@ -485,6 +552,51 @@ struct ScanLocalVPNSheet: View {
                         }
                     }
 
+                    if !proxyPortsWithoutGoogle.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            GlassSectionHeader(
+                                "检测到的代理端口（未通 Google / 需认证）",
+                                subtitle: "协议确认是 SOCKS5 / HTTP，可直接添加或填认证信息",
+                                icon: "lock.shield.fill",
+                                iconColor: .orange
+                            ) {
+                                GlassPill(text: "\(proxyPortsWithoutGoogle.count)", color: .orange)
+                            }
+
+                            ForEach(proxyPortsWithoutGoogle) { item in
+                                GlassCard(padding: 16, tint: .orange) {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        HStack(spacing: 8) {
+                                            Text("\(item.resolvedHost):\(item.port)")
+                                                .font(.headline.monospaced())
+                                            Spacer()
+                                            GlassPill(
+                                                text: item.authRequired ? "\(item.protocolType) 需认证" : item.protocolType,
+                                                color: .orange
+                                            )
+                                        }
+                                        Text(item.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        HStack(spacing: 10) {
+                                            Button("填写认证 / 选择协议添加") { authItem = item }
+                                                .font(.caption.weight(.semibold))
+                                                .frame(maxWidth: .infinity)
+                                                .glassButton(prominent: false, tint: .orange)
+                                            if !item.authRequired && !item.recommendedProto.isEmpty {
+                                                Button("直接添加") { save(item, username: "", password: "", protoOverride: nil, setAsDefault: false) }
+                                                    .font(.caption.weight(.semibold))
+                                                    .frame(maxWidth: .infinity)
+                                                    .glassButton(prominent: false, tint: GlassTheme.accent)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !otherOpenPorts.isEmpty {
                         GlassCard(padding: 16) {
                             Button {
@@ -492,10 +604,10 @@ struct ScanLocalVPNSheet: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text("其他开放端口")
+                                        Text("其他开放端口（非代理协议）")
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
-                                        Text("\(otherOpenPorts.count) 个未通 Google / 需认证")
+                                        Text("\(otherOpenPorts.count) 个端口未通过 SOCKS5/HTTP 握手，不能当作代理用")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
@@ -513,14 +625,14 @@ struct ScanLocalVPNSheet: View {
                                 ForEach(otherOpenPorts) { item in
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text("127.0.0.1:\(item.port)")
+                                            Text("\(item.resolvedHost):\(item.port)")
                                                 .font(.caption.bold().monospaced())
                                             Text(item.detail)
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        GlassPill(text: item.authRequired ? "\(item.protocolType) 需认证" : item.protocolType, color: item.authRequired ? Color.orange : Color.secondary)
+                                        GlassPill(text: item.protocolType, color: Color.secondary)
                                     }
                                     .padding(.vertical, 4)
                                 }
@@ -539,6 +651,61 @@ struct ScanLocalVPNSheet: View {
             .onDisappear {
                 ApproutecoreCancelLocalScan()
             }
+            .sheet(item: $authItem) { item in
+                LocalProxyAuthSheet(
+                    host: item.resolvedHost,
+                    port: item.port,
+                    defaultProto: item.recommendedProto == "HTTP" ? "HTTP" : "SOCKS5",
+                    onSelect: onSelect
+                )
+            }
+        }
+    }
+
+    private var tunGuideCard: some View {
+        GlassCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showTUNGuide.toggle() }
+                } label: {
+                    HStack {
+                        Label("纯 TUN 模式怎么连？（原理与操作指引）", systemImage: "lightbulb.max.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(GlassTheme.accent)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(showTUNGuide ? 180 : 0))
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showTUNGuide {
+                    Divider().overlay(Color.primary.opacity(0.08))
+                    Text("为什么纯 TUN 扫不到端口：TUN 是三层虚拟网卡，靠系统路由表把 IP 包送进网卡转发，本身不监听 TCP 代理端口。iOS 也不允许 App 读取其他 App 的 TUN 网卡数据。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("正确连法（链路：绑定 App → AppRoute → 对方本机代理端口 → 对方代理核心转发）：")
+                        .font(.caption.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("• Shadowrocket：底部「设置」→「代理」→ 开启「代理共享」（或在「配置」里开启 HTTP 代理），记下端口（常见 1080 / 7890），再回来扫描。")
+                        Text("• Quantumult X / Stash / Loon / Surge：开启「HTTP 代理」或「SOCKS5 监听 / 允许局域网连接」，记住端口号。")
+                        Text("• 对方若开启了账号密码认证：扫出来后点下方「填写认证 / 选择协议添加」，填上账号密码即可。")
+                        Text("• 若对方端口只绑在 Wi-Fi 地址上（如 192.168.x.x），用上方「探测局域网 / TUN 网关常见代理端口」或直接填那个 IP 探测。")
+                        Text("• 提示“确认是代理协议但未测通 Google”：多半是对方客户端的分流规则让 google.com 走了直连或拒绝，端口本身往往可用，点「直接添加」后用你的目标 App 实测。")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("TUN 是虚拟网卡而非监听端口，跨 App 无法直接读取；开启对方代理共享端口后即可桥接协同。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -546,7 +713,7 @@ struct ScanLocalVPNSheet: View {
         GlassCard(padding: 18, tint: GlassTheme.mint) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Text("127.0.0.1:\(item.port)")
+                    Text("\(item.resolvedHost):\(item.port)")
                         .font(.headline.monospaced())
                     GlassPill(text: item.protocolType, color: GlassTheme.mint)
                     Spacer()
@@ -560,10 +727,10 @@ struct ScanLocalVPNSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    Button("添加并设为默认") { save(item, setAsDefault: true) }
+                    Button("添加并设为默认") { save(item, username: "", password: "", protoOverride: nil, setAsDefault: true) }
                         .frame(maxWidth: .infinity)
                         .glassButton(prominent: true, tint: GlassTheme.mint)
-                    Button("仅添加节点") { save(item, setAsDefault: false) }
+                    Button("仅添加节点") { save(item, username: "", password: "", protoOverride: nil, setAsDefault: false) }
                         .frame(maxWidth: .infinity)
                         .glassButton(prominent: false, tint: GlassTheme.accent)
                 }
@@ -571,17 +738,36 @@ struct ScanLocalVPNSheet: View {
         }
     }
 
-    private func save(_ item: ScannedLocalPort, setAsDefault: Bool) {
-        let proto = item.recommendedProto == "HTTP" ? "HTTP" : "SOCKS5"
+    private func save(_ item: ScannedLocalPort, username: String, password: String, protoOverride: String?, setAsDefault: Bool) {
+        let rawProto = protoOverride ?? (item.recommendedProto == "HTTP" ? "HTTP" : "SOCKS5")
+        let proto = rawProto.uppercased() == "HTTP" ? "HTTP" : "SOCKS5"
+        let host = item.resolvedHost
+        let portLabel = host == "127.0.0.1" ? "\(item.port)" : "\(host):\(item.port)"
         let node = ProxyNode(
-            id: "local-\(item.port)",
-            name: "本机VPN (\(item.port))",
+            id: "local-\(host)-\(item.port)",
+            name: "本机VPN (\(portLabel))",
             protocolType: proto,
-            host: "127.0.0.1",
-            port: UInt16(item.port)
+            host: host,
+            port: UInt16(item.port),
+            username: username,
+            password: password
         )
         onSelect(node, setAsDefault)
         dismiss()
+    }
+
+    private func mergeResults(_ incoming: [ScannedLocalPort]) {
+        for item in incoming {
+            allResults.removeAll { $0.id == item.id }
+            allResults.append(item)
+        }
+        allResults.sort { a, b in
+            if a.googleOK != b.googleOK { return a.googleOK }
+            if a.confirmedProxy != b.confirmedProxy { return a.confirmedProxy }
+            if a.latencyMs > 0 && b.latencyMs > 0 && a.googleOK && b.googleOK { return a.latencyMs < b.latencyMs }
+            if a.port != b.port { return a.port < b.port }
+            return a.resolvedHost < b.resolvedHost
+        }
     }
 
     private func startScan() {
@@ -604,6 +790,143 @@ struct ScanLocalVPNSheet: View {
                 }
             }
         }
+    }
+
+    private func scanLANAndTUNPorts() {
+        isScanningLAN = true
+        manualProbeMsg = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var scanErr: NSError?
+            let jsonStr = ApproutecoreScanTUNCandidatePorts(10808, 2500, &scanErr)
+            DispatchQueue.main.async {
+                isScanningLAN = false
+                if let scanErr {
+                    manualProbeMsg = "局域网/网关探测失败：\(scanErr.localizedDescription)"
+                    return
+                }
+                if let data = jsonStr.data(using: .utf8),
+                   let decoded = try? JSONDecoder().decode([ScannedLocalPort].self, from: data) {
+                    mergeResults(decoded)
+                    manualProbeMsg = decoded.isEmpty
+                        ? "未在 Wi-Fi 地址或常见 TUN 网关（198.18.0.1 等）上发现额外代理端口。若对方开着代理共享，可用上方「直接探测」输入具体端口确认。"
+                        : "在局域网/网关地址上额外发现 \(decoded.count) 个代理端口，已合并到下方列表。"
+                }
+            }
+        }
+    }
+
+    private func probeManualPort() {
+        guard let port = Int(manualPort.trimmingCharacters(in: .whitespaces)), port >= 1, port <= 65535 else {
+            manualProbeMsg = "请输入 1~65535 之间的有效端口号"
+            return
+        }
+        let host = manualHost.trimmingCharacters(in: .whitespaces)
+        isProbingManual = true
+        manualProbeMsg = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var probeErr: NSError?
+            let jsonStr = ApproutecoreProbeProxyPort(host, port, 3500, &probeErr)
+            DispatchQueue.main.async {
+                isProbingManual = false
+                if let probeErr {
+                    manualProbeMsg = "探测失败：\(probeErr.localizedDescription)"
+                    return
+                }
+                guard let data = jsonStr.data(using: .utf8),
+                      let item = try? JSONDecoder().decode(ScannedLocalPort.self, from: data) else {
+                    manualProbeMsg = "探测返回解析失败"
+                    return
+                }
+                mergeResults([item])
+                if item.googleOK {
+                    manualProbeMsg = "端口 \(item.id) 验证通过，已列入「可用 VPN 端口」"
+                } else if item.confirmedProxy {
+                    manualProbeMsg = "端口 \(item.id) 确认是代理（\(item.protocolType)），已列入下方「检测到的代理端口」"
+                } else {
+                    manualProbeMsg = "端口 \(item.id) 未开放，或不是 HTTP/SOCKS5 代理协议"
+                }
+            }
+        }
+    }
+}
+
+private struct LocalProxyAuthSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let host: String
+    let port: Int
+    let defaultProto: String
+    let onSelect: (ProxyNode, Bool) -> Void
+
+    @State private var proto = "SOCKS5"
+    @State private var username = ""
+    @State private var password = ""
+
+    private var hostAndPortLabel: String {
+        host == "127.0.0.1" ? "\(host):\(port)" : "\(host):\(port)"
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("目标代理：\(hostAndPortLabel)")
+                        .font(.headline.monospaced())
+                    Text("填入对方代理要求的用户名/密码（无密码可留空），并确认协议类型。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Picker("代理协议", selection: $proto) {
+                    Text("SOCKS5").tag("SOCKS5")
+                    Text("HTTP (CONNECT)").tag("HTTP")
+                }
+                .pickerStyle(.segmented)
+
+                TextField("用户名（可留空）", text: $username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .textFieldStyle(.roundedBorder)
+
+                SecureField("密码（可留空）", text: $password)
+                    .textFieldStyle(.roundedBorder)
+
+                Spacer()
+                VStack(spacing: 10) {
+                    Button("添加并设为默认节点") { save(setAsDefault: true) }
+                        .frame(maxWidth: .infinity)
+                        .glassButton(prominent: true, tint: GlassTheme.accent)
+                    Button("仅添加节点") { save(setAsDefault: false) }
+                        .frame(maxWidth: .infinity)
+                        .glassButton(prominent: false, tint: GlassTheme.accent)
+                }
+            }
+            .padding(20)
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("代理认证设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { proto = defaultProto }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func save(setAsDefault: Bool) {
+        let node = ProxyNode(
+            id: "local-\(host)-\(port)",
+            name: "本机VPN (\(hostAndPortLabel))",
+            protocolType: proto,
+            host: host,
+            port: UInt16(port),
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: password
+        )
+        onSelect(node, setAsDefault)
+        dismiss()
     }
 }
 
