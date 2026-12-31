@@ -73,23 +73,48 @@ static NSString *ARE_IdentifierFromRule(id rule) {
             return [head lastPathComponent];
         }
     }
+
+    // Fallback: parse `matchSigningIdentifier = xxx` from description text
+    NSString *desc = [rule description];
+    if ([desc isKindOfClass:[NSString class]]) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"matchSigningIdentifier\\s*=\\s*([A-Za-z0-9._-]+)" options:0 error:nil];
+        NSTextCheckingResult *m = [re firstMatchInString:desc options:0 range:NSMakeRange(0, desc.length)];
+        if (m && [m numberOfRanges] >= 2) {
+            return [desc substringWithRange:[m rangeAtIndex:1]];
+        }
+    }
     return @"";
+}
+
+/// NetworkExtension exposes appRules / safariDomains as NSSet on some iOS versions and NSArray on others.
+static NSArray *ARE_AsArray(id value) {
+    if ([value isKindOfClass:[NSArray class]]) return (NSArray *)value;
+    if ([value isKindOfClass:[NSSet class]]) return [(NSSet *)value allObjects];
+    if ([value isKindOfClass:[NSOrderedSet class]]) return [(NSOrderedSet *)value array];
+    return nil;
+}
+
+static BOOL ARE_RuleArrayLooksLikeRules(NSArray *arr) {
+    if (arr.count == 0) return NO;
+    id first = arr.firstObject;
+    if (ARE_IdentifierFromRule(first).length > 0) return YES;
+    return NO;
 }
 
 static NSArray *ARE_RuleArraysFromManager(id manager) {
     if (!manager) return @[];
     NSMutableArray *candidates = [NSMutableArray array];
     for (NSString *key in @[ @"appRules", @"applicationRules", @"appProxyRules" ]) {
-        id v = ARE_SafeKVC(manager, key);
-        if ([v isKindOfClass:[NSArray class]]) [candidates addObject:v];
+        id v = ARE_AsArray(ARE_SafeKVC(manager, key));
+        if (v && ![candidates containsObject:v]) [candidates addObject:v];
     }
     const char *appIvarNames[] = { "_appRules", "_applicationRules", "_appProxyRules", NULL };
     for (int idx = 0; appIvarNames[idx] != NULL; idx++) {
-        id v = ARE_ObjectIVar(manager, appIvarNames[idx]);
-        if ([v isKindOfClass:[NSArray class]] && ![candidates containsObject:v]) [candidates addObject:v];
+        id v = ARE_AsArray(ARE_ObjectIVar(manager, appIvarNames[idx]));
+        if (v && ![candidates containsObject:v]) [candidates addObject:v];
     }
 
-    // Generic ivar fallback: find any NSArray ivar whose elements look like NEAppRule (respond to matchSigningIdentifier or have _matchSigningIdentifier)
+    // Generic ivar fallback: find any array/set ivar whose elements look like NEAppRule
     Class cls = object_getClass(manager);
     while (cls) {
         unsigned int count = 0;
@@ -98,15 +123,13 @@ static NSArray *ARE_RuleArraysFromManager(id manager) {
             const char *type = ivar_getTypeEncoding(ivars[i]);
             if (!type || type[0] != '@') continue;
             @try {
-                id val = object_getIvar(manager, ivars[i]);
-                if (![val isKindOfClass:[NSArray class]] || [(NSArray *)val count] == 0) continue;
+                id raw = object_getIvar(manager, ivars[i]);
+                NSArray *val = ARE_AsArray(raw);
+                if (!ARE_RuleArrayLooksLikeRules(val)) continue;
                 BOOL already = NO;
-                for (NSArray *c in candidates) { if (c == val) { already = YES; break; } }
+                for (NSArray *c in candidates) { if (c == val || [c isEqualToArray:val]) { already = YES; break; } }
                 if (already) continue;
-                id first = [(NSArray *)val firstObject];
-                if (ARE_SafeKVC(first, @"matchSigningIdentifier") != nil || ARE_ObjectIVar(first, "_matchSigningIdentifier") != nil) {
-                    [candidates addObject:val];
-                }
+                [candidates addObject:val];
             } @catch (__unused NSException *e) {
                 // ignore unreadable ivar
             }
@@ -139,9 +162,9 @@ NSArray<NSString *> *AppRouteExtractVPNBoundIdentifiers(NSArray *managers) {
 NSArray<NSString *> *AppRouteExtractVPNSafariDomains(NSArray *managers) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (id manager in managers) {
-        id v = ARE_AnyKey(manager, @[ @"safariDomains", @"safariDomain" ]);
-        if (![v isKindOfClass:[NSArray class]]) {
-            v = ARE_ObjectIVar(manager, "_safariDomains");
+        id v = ARE_AsArray(ARE_AnyKey(manager, @[ @"safariDomains", @"safariDomain" ]));
+        if (!v) {
+            v = ARE_AsArray(ARE_ObjectIVar(manager, "_safariDomains"));
         }
         if ([v isKindOfClass:[NSArray class]]) {
             for (id d in (NSArray *)v) {
@@ -184,8 +207,13 @@ NSString *AppRouteRuntimeDiagnostics(NSArray *managers) {
             if (ivars) free(ivars);
             cls = class_getSuperclass(cls);
         }
-        [lines appendString:@"appRules KVC present: "];
-        [lines appendString:([manager respondsToSelector:NSSelectorFromString(@"appRules")] ? @"YES\n\n" : @"NO\n\n")];
+        [lines appendString:@"appRules respondsToSelector: "];
+        [lines appendString:([manager respondsToSelector:NSSelectorFromString(@"appRules")] ? @"YES\n" : @"NO\n")];
+        id kvcVal = ARE_SafeKVC(manager, @"appRules");
+        NSArray *kvcArr = ARE_AsArray(kvcVal);
+        [lines appendFormat:@"appRules KVC raw class: %@, normalized count: %lu\n\n",
+            kvcVal ? NSStringFromClass(object_getClass(kvcVal)) : @"nil",
+            (unsigned long)(kvcArr ? kvcArr.count : 0)];
     }
     return lines.length ? lines : @"无管理器实例";
 }
