@@ -1,5 +1,27 @@
 import Foundation
 
+/// Performs a real create/write/read/remove probe inside an App Group container.
+/// `containerURL` alone can return a non-nil path for groups the sandbox later denies.
+private func approuteProbeGroupWritable(_ group: String) -> Bool {
+    let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: trimmed) else {
+        return false
+    }
+    let fm = FileManager.default
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        let probeURL = dir.appendingPathComponent(".approute_rw_probe_\(UUID().uuidString)")
+        let payload = Data("ok".utf8)
+        try payload.write(to: probeURL, options: .atomic)
+        defer { try? fm.removeItem(at: probeURL) }
+        let readBack = try Data(contentsOf: probeURL)
+        return readBack == payload
+    } catch {
+        return false
+    }
+}
+
 public enum AppRouteConstants {
     private static func infoString(_ key: String, fallback: String) -> String {
         if let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
@@ -28,10 +50,7 @@ public enum AppRouteConstants {
         return groups.filter { !$0.isEmpty }
     }
 
-    /// Resolves an App Group that the binary's code-signing entitlements can actually open.
-    /// Falls back to Info.plist / embedded.mobileprovision values so resigned IPAs work
-    /// even when embedded.mobileprovision lists a group not granted to the binary.
-    public static let appGroupId: String = {
+    private static func candidateAppGroups() -> [String] {
         var candidates: [String] = []
         let infoGroup = infoString("AppRouteAppGroupId", fallback: "")
         if !infoGroup.isEmpty && !infoGroup.hasPrefix("$(") {
@@ -40,28 +59,25 @@ public enum AppRouteConstants {
         for group in readProvisionAppGroups() where !candidates.contains(group) {
             candidates.append(group)
         }
-        if candidates.isEmpty {
+        if !candidates.contains("group.com.approute.ios") {
             candidates.append("group.com.approute.ios")
         }
-        for group in candidates {
-            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
-                return group
-            }
+        return candidates
+    }
+
+    /// Resolves an App Group that passes an actual write probe, not just a non-nil containerURL.
+    /// Keeps the Info.plist group first when it is genuinely writable so existing data stays reachable.
+    public static let appGroupId: String = {
+        let candidates = candidateAppGroups()
+        for group in candidates where approuteProbeGroupWritable(group) {
+            return group
         }
-        return candidates[0]
+        return candidates.first ?? "group.com.approute.ios"
     }()
 
     /// Candidate App Group IDs for diagnostics display.
     public static func appGroupCandidatesForDiagnostics() -> [String] {
-        var candidates: [String] = []
-        let infoGroup = infoString("AppRouteAppGroupId", fallback: "")
-        if !infoGroup.isEmpty && !infoGroup.hasPrefix("$(") {
-            candidates.append(infoGroup)
-        }
-        for group in readProvisionAppGroups() where !candidates.contains(group) {
-            candidates.append(group)
-        }
-        return candidates
+        candidateAppGroups()
     }
 
     public static let mainBundleId: String = {
@@ -624,6 +640,7 @@ public final class AppRouteStore {
     private let logFlushQueue = DispatchQueue(label: "approute.store.logflush", qos: .utility)
     private var pendingLogs: [FlowLogEntry] = []
     private var pendingFlushWork: DispatchWorkItem?
+    private var lastWriteErrorMessage: String?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -639,10 +656,15 @@ public final class AppRouteStore {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppRouteConstants.appGroupId)
     }
 
-    /// Lightweight accessibility check without rewriting user config files.
+    /// Real write-probe accessibility check on the selected App Group.
     public func isAppGroupAccessible() -> Bool {
-        guard let dir = containerURL() else { return false }
-        return FileManager.default.isWritableFile(atPath: dir.path)
+        approuteProbeGroupWritable(AppRouteConstants.appGroupId)
+    }
+
+    /// Last config save failure detail, or nil after the most recent save succeeded.
+    public func lastConfigWriteError() -> String? {
+        ioLock.lock(); defer { ioLock.unlock() }
+        return lastWriteErrorMessage
     }
 
     public func hasCompiledRulesFile() -> Bool {
@@ -665,14 +687,22 @@ public final class AppRouteStore {
     @discardableResult
     public func saveConfig(_ config: AppRouteConfig) -> Bool {
         ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.configFileName),
-              let data = try? encoder.encode(config) else {
+        guard let dir = containerURL() else {
+            lastWriteErrorMessage = "App Group 容器不可用（\(AppRouteConstants.appGroupId)）"
             return false
         }
+        guard let data = try? encoder.encode(config) else {
+            lastWriteErrorMessage = "配置 JSON 编码失败"
+            return false
+        }
+        let url = dir.appendingPathComponent(AppRouteConstants.configFileName)
         do {
             try data.write(to: url, options: .atomic)
+            lastWriteErrorMessage = nil
             return true
         } catch {
+            let ns = error as NSError
+            lastWriteErrorMessage = "\(ns.localizedDescription) [\(ns.domain):\(ns.code)]"
             return false
         }
     }

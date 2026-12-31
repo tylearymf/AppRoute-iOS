@@ -95,6 +95,7 @@ struct ContentView: View {
 
     // Self-check states
     @State private var appGroupOK = false
+    @State private var configWriteErrorText = "无"
     @State private var appexPresent = false
     @State private var appexBundleId = "-"
     @State private var appexProvisionAppId = "-"
@@ -1492,6 +1493,7 @@ struct ContentView: View {
                                 diagnosticRow(label: "系统按需连接 (On-Demand)", value: systemOnDemandEnabled ? "已开启" : "已关闭")
                                 diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
                                 diagnosticRow(label: "App Group 共享", value: appGroupOK ? "正常 ✅" : "失败 ❌", isAlert: !appGroupOK)
+                                diagnosticRow(label: "最近配置写入", value: configWriteErrorText == "无" ? "正常 ✅" : configWriteErrorText, isAlert: configWriteErrorText != "无")
                                 diagnosticRow(label: "当前 App Group", value: AppRouteConstants.appGroupId, isMono: true)
                                 diagnosticRow(label: "主 Bundle ID", value: Bundle.main.bundleIdentifier ?? "-", isMono: true)
                                 diagnosticRow(label: "扩展 Bundle ID", value: appexBundleId, isMono: true)
@@ -1896,6 +1898,7 @@ struct ContentView: View {
         }
 
         appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
+        configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
 
         refreshObservedTunnelApps()
         NEAppProxyProviderManager.loadAllFromPreferences { managers, error in
@@ -2110,7 +2113,9 @@ struct ContentView: View {
         guard !isTogglingMaster else { return }
         isTogglingMaster = true
         config.isEnabled = enabled
-        appGroupOK = AppRouteStore.shared.saveConfig(config)
+        let masterSaved = AppRouteStore.shared.saveConfig(config)
+        configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
+        appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
 
         guard let manager = mdmManagers.first else {
             isTogglingMaster = false
@@ -2170,7 +2175,7 @@ struct ContentView: View {
                        let session = manager.connection as? NETunnelProviderSession {
                         try? session.sendProviderMessage(Data("__master_off__".utf8)) { _ in }
                     }
-                    if appGroupOK {
+                    if masterSaved {
                         showToast("总开关已关闭，已进入待机直连（绑定 App 直接上网）")
                     } else {
                         showToast("已通知扩展进入直连待机，但共享存储写入失败，请检查 App Group")
@@ -2208,7 +2213,12 @@ struct ContentView: View {
     }
 
     private func persistAndNotify(changedBundleId: String?, quiet: Bool = false) {
-        appGroupOK = AppRouteStore.shared.saveConfig(config)
+        let saved = AppRouteStore.shared.saveConfig(config)
+        configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
+        guard saved else {
+            if !quiet { showToast("配置保存失败：\(configWriteErrorText)") }
+            return
+        }
         if !config.isEnabled && vpnStatus != .connected {
             if !quiet { showToast("配置已保存（开启总开关后生效）") }
             return
