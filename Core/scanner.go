@@ -266,10 +266,10 @@ func testSocks5Google(ctx context.Context, host string, port int, timeout time.D
 
 	// Send SOCKS5 CONNECT to www.google.com:443
 	start := time.Now()
-	host := "www.google.com"
-	req := make([]byte, 0, 7+len(host))
-	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
-	req = append(req, []byte(host)...)
+	targetHost := "www.google.com"
+	req := make([]byte, 0, 7+len(targetHost))
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+	req = append(req, []byte(targetHost)...)
 	portBytes := make([]byte, 2)
 	binary.BigEndian.PutUint16(portBytes, 443)
 	req = append(req, portBytes...)
