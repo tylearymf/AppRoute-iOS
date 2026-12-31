@@ -730,7 +730,7 @@ struct ContentView: View {
         for bid in mdmBoundAppIDs + observedTunnelAppIDs {
             let key = bid.lowercased()
             guard !key.isEmpty, !seen.contains(key) else { continue }
-            seen.add(key)
+            seen.insert(key)
             let knownName = matchingRule(for: bid)?.displayName ?? Self.presetName(for: bid) ?? bid
             result.append(ManageEngineAppItem(bundleId: bid, name: knownName, sourceGroup: "system"))
         }
