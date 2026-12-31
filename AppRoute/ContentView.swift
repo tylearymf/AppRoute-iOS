@@ -99,6 +99,7 @@ struct ContentView: View {
     @State private var systemOnDemandEnabled = false
     @State private var mdmBoundAppIDs: [String] = []
     @State private var mdmBoundSafariDomains: [String] = []
+    @State private var mdmManagerDebugInfo: String = ""
     @State private var observedTunnelAppIDs: [String] = []
     @State private var isTogglingMaster = false
     @State private var toastMessage: String?
@@ -1638,14 +1639,16 @@ struct ContentView: View {
                     mdmManagers = []
                     mdmBoundAppIDs = []
                     mdmBoundSafariDomains = []
+                    mdmManagerDebugInfo = ""
                     vpnStatus = .invalid
                     return
                 }
                 let list = managers ?? []
                 mdmManagers = list
+                mdmManagerDebugInfo = list.isEmpty ? "" : list.map { String(describing: $0) }.joined(separator: "\n\n")
                 mdmBoundAppIDs = Self.extractBoundAppIdentifiers(from: list)
                 var safariDomains: [String] = []
-                for domain in list.flatMap({ $0.safariDomains ?? [] }) where !domain.isEmpty {
+                for domain in Self.extractSafariDomains(from: list) where !domain.isEmpty {
                     if !safariDomains.contains(domain) { safariDomains.append(domain) }
                 }
                 mdmBoundSafariDomains = safariDomains
@@ -1676,12 +1679,48 @@ struct ContentView: View {
         }
     }
 
+    /// `appRules` and `safariDomains` on NETunnelProviderManager are marked unavailable on iOS SDK,
+    /// so access them dynamically via KVC guarded by responds(to:) (no crash if selector is absent).
+    private static func dynamicValue(_ object: Any, key: String) -> Any? {
+        if let obj = object as? NSObject {
+            let selector = NSSelectorFromString(key)
+            if obj.responds(to: selector) {
+                return obj.value(forKey: key)
+            }
+        }
+        for child in Mirror(reflecting: object).children where child.label == key {
+            return child.value
+        }
+        return nil
+    }
+
     private static func extractBoundAppIdentifiers(from managers: [NEAppProxyProviderManager]) -> [String] {
         var result: [String] = []
-        for rule in managers.flatMap({ $0.appRules ?? [] }) {
-            let identifier = rule.matchSigningIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !identifier.isEmpty, !result.contains(identifier) {
-                result.append(identifier)
+        for manager in managers {
+            guard let rules = dynamicValue(manager, key: "appRules") as? [AnyObject] else { continue }
+            for rule in rules {
+                let raw = dynamicValue(rule, key: "matchSigningIdentifier") as? String
+                var identifier = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if identifier.isEmpty,
+                   let path = dynamicValue(rule, key: "matchPath") as? String,
+                   path.contains(".app") {
+                    identifier = (path as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+                }
+                if !identifier.isEmpty, !result.contains(identifier) {
+                    result.append(identifier)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func extractSafariDomains(from managers: [NEAppProxyProviderManager]) -> [String] {
+        var result: [String] = []
+        for manager in managers {
+            if let domains = dynamicValue(manager, key: "safariDomains") as? [String] {
+                for domain in domains where !result.contains(domain) {
+                    result.append(domain)
+                }
             }
         }
         return result
@@ -1829,6 +1868,20 @@ struct ContentView: View {
                             }
                         }
                     }
+                }
+
+                if !mdmManagerDebugInfo.isEmpty {
+                    DisclosureGroup("原始管理器信息（排查用，长按可复制）") {
+                        Text(mdmManagerDebugInfo)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 6)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
