@@ -567,7 +567,7 @@ struct ScanLocalVPNSheet: View {
                                 GlassCard(padding: 16, tint: .orange) {
                                     VStack(alignment: .leading, spacing: 10) {
                                         HStack(spacing: 8) {
-                                            Text("\(item.resolvedHost):\(item.port)")
+                                            Text(verbatim: "\(item.resolvedHost):\(item.port)")
                                                 .font(.headline.monospaced())
                                             Spacer()
                                             GlassPill(
@@ -625,7 +625,7 @@ struct ScanLocalVPNSheet: View {
                                 ForEach(otherOpenPorts) { item in
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text("\(item.resolvedHost):\(item.port)")
+                                            Text(verbatim: "\(item.resolvedHost):\(item.port)")
                                                 .font(.caption.bold().monospaced())
                                             Text(item.detail)
                                                 .font(.caption2)
@@ -713,7 +713,7 @@ struct ScanLocalVPNSheet: View {
         GlassCard(padding: 18, tint: GlassTheme.mint) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Text("\(item.resolvedHost):\(item.port)")
+                    Text(verbatim: "\(item.resolvedHost):\(item.port)")
                         .font(.headline.monospaced())
                     GlassPill(text: item.protocolType, color: GlassTheme.mint)
                     Spacer()

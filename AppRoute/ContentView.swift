@@ -1313,7 +1313,7 @@ struct ContentView: View {
                             GlassPill(text: "默认", color: GlassTheme.accent)
                         }
                     }
-                    Text("\(node.host):\(node.port)")
+                    Text(verbatim: "\(node.host):\(node.port)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
