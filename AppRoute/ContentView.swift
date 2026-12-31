@@ -207,7 +207,7 @@ struct ContentView: View {
             .sheet(item: $activeSheet) { sheet in
                 switch sheet {
                 case .importSub:
-                    ImportSubscriptionSheet(initialURL: config.subscriptionURL ?? "", initialSources: sourcesForDisplay) { result in
+                    ImportSubscriptionSheet(initialURL: "", initialSources: sourcesForDisplay) { result in
                         applySubscriptionImport(result)
                         selectedTab = .nodes
                     }
@@ -2365,6 +2365,7 @@ struct ContentView: View {
         } else if result.replaceExisting {
             config.nodes = result.nodes
             config.subscriptionSources = []
+            config.subscriptionURL = ""
             sanitizeNodeReferences()
         } else {
             var endpoints = Set(config.nodes.map { "\($0.protocolType.uppercased())|\($0.host.lowercased())|\($0.port)" })
@@ -2479,6 +2480,9 @@ struct ContentView: View {
 
     private func removeSubscriptionSource(_ source: SubscriptionSource, removeNodes: Bool) {
         config.subscriptionSources.removeAll { $0.id == source.id }
+        if config.subscriptionURL == source.url {
+            config.subscriptionURL = config.subscriptionSources.last?.url ?? ""
+        }
         if removeNodes {
             config.nodes.removeAll { $0.subscriptionSourceId == source.id }
             sanitizeNodeReferences()
