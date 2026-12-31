@@ -115,7 +115,6 @@ public enum AppRouteConstants {
     public static let logFileName = "approute_logs.json"
     public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
-    public static let observedTunnelAppsFileName = "approute_observed_tunnel_apps.json"
     public static let directNodeId = "DIRECT"
 }
 
@@ -396,16 +395,6 @@ public struct ManageEngineAppItem: Codable, Identifiable, Hashable {
         self.iconURL = iconURL
         self.appIdString = appIdString
         self.sourceGroup = sourceGroup
-    }
-}
-
-public struct ObservedTunnelApp: Codable, Hashable {
-    public var bundleId: String
-    public var lastSeenAt: Date
-
-    public init(bundleId: String, lastSeenAt: Date) {
-        self.bundleId = bundleId
-        self.lastSeenAt = lastSeenAt
     }
 }
 
@@ -707,7 +696,7 @@ public final class AppRouteStore {
         }
     }
 
-    /// Removes locally persisted config/logs/traffic/rules/observed-app caches from the App Group
+    /// Removes locally persisted config/logs/traffic/rules caches from the App Group
     /// container and writes a fresh default config. Never touches MDM profiles or system appRules.
     public func clearAllLocalData() -> Bool {
         ioLock.lock()
@@ -717,7 +706,8 @@ public final class AppRouteStore {
                 AppRouteConstants.logFileName,
                 AppRouteConstants.trafficUsageFileName,
                 AppRouteConstants.compiledRulesFileName,
-                AppRouteConstants.observedTunnelAppsFileName
+                // Legacy cache file from versions that tracked observed tunnel apps.
+                "approute_observed_tunnel_apps.json"
             ]
             let fm = FileManager.default
             for name in names {
@@ -867,50 +857,11 @@ public final class AppRouteStore {
         try? FileManager.default.removeItem(at: url)
     }
 
-    public func loadObservedTunnelApps() -> [ObservedTunnelApp] {
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.observedTunnelAppsFileName),
-              let data = try? Data(contentsOf: url),
-              let items = try? decoder.decode([ObservedTunnelApp].self, from: data) else {
-            return []
-        }
-        return items.sorted { $0.lastSeenAt > $1.lastSeenAt }
-    }
-
     /// Share / notification / widget / keyboard extensions run in separate processes with their own
     /// bundle IDs (e.g. `com.atebits.Tweetie2.ShareExtension`); they are not standalone user apps.
     public static func isAuxiliaryAppExtension(_ bundleId: String) -> Bool {
         let last = (bundleId.split(separator: ".").last.map(String.init) ?? bundleId).lowercased()
         return last.hasSuffix("extension") || last.contains("widget") || last.hasSuffix("appex")
-    }
-
-    /// Merges recent flow logs into a persistent observed-app list so short log rotation does not lose tunnel apps.
-    @discardableResult
-    public func mergeObservedTunnelApps(from logs: [FlowLogEntry]) -> [ObservedTunnelApp] {
-        ioLock.lock(); defer { ioLock.unlock() }
-        let url = containerURL()?.appendingPathComponent(AppRouteConstants.observedTunnelAppsFileName)
-        var map: [String: ObservedTunnelApp] = [:]
-        if let url, let data = try? Data(contentsOf: url),
-           let existing = try? decoder.decode([ObservedTunnelApp].self, from: data) {
-            for item in existing where !item.bundleId.isEmpty && !Self.isAuxiliaryAppExtension(item.bundleId) {
-                map[item.bundleId.lowercased()] = item
-            }
-        }
-        for log in logs {
-            let bid = log.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bid.isEmpty, bid.uppercased() != "SYSTEM", !Self.isAuxiliaryAppExtension(bid) else { continue }
-            let key = bid.lowercased()
-            if let existing = map[key] {
-                if log.timestamp > existing.lastSeenAt { map[key] = ObservedTunnelApp(bundleId: existing.bundleId, lastSeenAt: log.timestamp) }
-            } else {
-                map[key] = ObservedTunnelApp(bundleId: bid, lastSeenAt: log.timestamp)
-            }
-        }
-        let merged = map.values.sorted { $0.lastSeenAt > $1.lastSeenAt }
-        if let url, let data = try? encoder.encode(merged) {
-            try? data.write(to: url, options: .atomic)
-        }
-        return merged
     }
 
     public func loadCompiledRulesJSON() -> String {

@@ -109,7 +109,6 @@ struct ContentView: View {
     @State private var mdmBoundAppIDs: [String] = []
     @State private var mdmBoundSafariDomains: [String] = []
     @State private var mdmManagerDebugInfo: String = ""
-    @State private var observedTunnelAppIDs: [String] = []
     @State private var mdmAppFilter: MDMAppFilter = .all
     @State private var mdmAppSearch = ""
     @State private var pendingDeleteRule: AppSplitRule?
@@ -704,13 +703,11 @@ struct ContentView: View {
         Set(mdmBoundAppIDs.map { $0.lowercased() })
     }
 
-    /// Apps bound in the MDM-delivered VPN profile. Only falls back to observed non-extension apps
-    /// when profile bindings could not be read. Auxiliary extension processes are never listed.
+    /// Apps strictly bound in the MDM-delivered VPN profile. No tunnel-observation fallback.
     private var mdmDisplayApps: [ManageEngineAppItem] {
         var result: [ManageEngineAppItem] = []
         var seen = Set<String>()
-        let sourceIDs = mdmBoundAppIDs.isEmpty ? observedTunnelAppIDs : mdmBoundAppIDs
-        for bid in sourceIDs {
+        for bid in mdmBoundAppIDs {
             let key = bid.lowercased()
             guard !key.isEmpty, !seen.contains(key), !AppRouteStore.isAuxiliaryAppExtension(bid) else { continue }
             seen.insert(key)
@@ -787,7 +784,7 @@ struct ContentView: View {
                     } else {
                         Text(mdmManagers.isEmpty
                             ? "尚未检测到 MDM Per-App VPN 配置。请先通过 MDM 下发并安装 AppRoute 的 Per-App VPN 描述文件。"
-                            : "系统已加载 VPN 配置，但未在公开/运行时 appRules 字段中返回可读的应用列表（部分 iOS 版本或 MDM 下发方式会这样）。下方先列出实际进过隧道的 App 作为补充；可在「诊断」里查看运行时字段扫描结果。")
+                            : "系统已加载 VPN 配置，但未在运行时 appRules 字段中返回可读的应用列表（部分 iOS 版本或 MDM 下发方式会这样）。可点「重新读取」重试，或在「诊断详情」里查看运行时字段扫描结果。")
                             .font(.caption2)
                             .foregroundStyle(mdmManagers.isEmpty ? Color.secondary : Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
@@ -834,7 +831,7 @@ struct ContentView: View {
                     GlassEmptyState(
                         icon: "building.2",
                         title: mdmDisplayApps.isEmpty ? "暂未读到已绑定的 App" : "没有匹配的应用",
-                        message: mdmDisplayApps.isEmpty ? "点上方「重新读取」刷新系统 VPN 配置；若系统不开放 appRules 字段，打开任一已绑定 App 产生流量后，这里会通过隧道观测自动出现。" : "换个关键词或切换上方筛选条件试试。",
+                        message: mdmDisplayApps.isEmpty ? "点上方「重新读取」刷新系统 VPN 配置；若仍为空，请确认 MDM 已下发 Per-App VPN 描述文件并关联了受管 App。" : "换个关键词或切换上方筛选条件试试。",
                         color: .secondary
                     )
                 }
@@ -889,7 +886,6 @@ struct ContentView: View {
 
     private func mdmAppRuleCard(_ item: ManageEngineAppItem) -> some View {
         let effective = effectiveRule(for: item)
-        let inTunnel = profileBoundLowerSet.contains(item.bundleId.lowercased())
         let hasRule = hasCustomRule(for: item)
 
         let enabledBinding = Binding<Bool>(
@@ -949,12 +945,12 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text(inTunnel ? "描述文件已绑定" : "隧道观测补充")
+                    Text("描述文件已绑定")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(inTunnel ? GlassTheme.mint : .orange)
+                        .foregroundStyle(GlassTheme.mint)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background((inTunnel ? GlassTheme.mint : Color.orange).opacity(0.12), in: Capsule())
+                        .background(GlassTheme.mint.opacity(0.12), in: Capsule())
                     Text(hasRule ? "独立策略" : "跟随默认回退")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(hasRule ? GlassTheme.accent : Color.secondary)
@@ -1577,7 +1573,6 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 refreshAll()
-                refreshObservedTunnelApps()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1603,7 +1598,6 @@ struct ContentView: View {
         }
         let ok = AppRouteStore.shared.clearAllLocalData()
         config = AppRouteStore.shared.loadConfig()
-        observedTunnelAppIDs = []
         logs = []
         trafficUsage = []
         configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
@@ -1946,7 +1940,6 @@ struct ContentView: View {
         appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
         configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
 
-        refreshObservedTunnelApps()
         NEAppProxyProviderManager.loadAllFromPreferences { managers, error in
             DispatchQueue.main.async {
                 if let error {
@@ -1992,12 +1985,6 @@ struct ContentView: View {
                 }
             }
         }
-    }
-
-    /// Persistent merge of apps that have actually sent flows into the extension (survives short log rotation).
-    private func refreshObservedTunnelApps() {
-        let merged = AppRouteStore.shared.mergeObservedTunnelApps(from: AppRouteStore.shared.loadLogs())
-        observedTunnelAppIDs = merged.map(\.bundleId)
     }
 
     private func matchingRule(for bundleId: String) -> AppSplitRule? {
@@ -2106,30 +2093,6 @@ struct ContentView: View {
                         label: "Safari 域名规则 (\(mdmBoundSafariDomains.count))",
                         value: mdmBoundSafariDomains.joined(separator: ", ")
                     )
-                }
-
-                Divider().overlay(Color.primary.opacity(0.08))
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("近期进入过扩展的 App（按转发日志，最多 12 个）")
-                        .font(.caption.weight(.medium))
-                    if observedTunnelAppIDs.isEmpty {
-                        Text("暂无流量日志。打开绑定 App 产生网络请求后，这里会出现对应的 Bundle ID，可用来验证是否真的进了隧道。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(observedTunnelAppIDs, id: \.self) { bid in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text("•")
-                                    .font(.caption2)
-                                    .foregroundStyle(GlassTheme.mint)
-                                Text(bid)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.primary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
                 }
 
                 if !mdmManagerDebugInfo.isEmpty {
