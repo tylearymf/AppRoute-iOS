@@ -198,9 +198,15 @@ open AppRoute.xcodeproj
 3. **订阅健康管理**：「节点」Tab 中的 **「订阅健康」** 卡片会展示每个 `http(s)` 来源的已用/剩余流量、到期倒计时、过滤/去重统计与更新时间；开启「自动更新订阅」后，App 回到前台会自动刷新超过 24 小时未更新的来源，若节点数异常暴跌会自动保护跳过（手动刷新时需二次确认）。
 
 #### 5.2 配置按应用分流与规则集
-切换到 AppRoute 底部 **「分流」** Tab（首次安装默认预置了 Safari / Chrome / Edge 三条开启直连的示例规则，以及默认关闭的 Telegram）：
-1. **添加或编辑应用规则**：点击右上角 **`+ 添加`**（或概览页「快捷操作 → 添加分流」），从常用应用预设选择或手动填写目标 App 的 Bundle ID。
-2. **为每个 App 选择模式与节点**：
+切换到 AppRoute 底部 **「分流」** Tab。应用绑定关系完全由 MDM 下发，**不支持在 App 内手动添加或绑定 App**：
+1. **连接 ManageEngine 拉取全量受管应用（推荐）**：
+   - 点击分流页右上角 **「MDM 设置」**（或「连接 / 选设备」），选择 **云端版 OAuth**（Zoho Self Client + 只读权限 `MDMOnDemand.MDMInventory.READ`，授权后自动保存长期 refresh_token，密钥仅存放在本机 Keychain）或 **本地部署 API Key**。
+   - 拉取设备列表后点选你的 iPhone 完成一次绑定，再点击 **「从 MDM 同步应用」** 即可展示 ManageEngine 下发的**全部**受管 App（不截断，含官方名称、图标与 Bundle ID）。
+   - 未配置 API 时，列表暂时展示系统 VPN 可读取的绑定 App 与近期实际进入扩展的 App（后者持久化合并，不会被短日志覆盖）。
+2. **理解「已进入隧道」与历史保留规则**：
+   - **已进入隧道**（绿）：出现在系统 VPN `appRules` 或实际进过扩展的 App 记录中；**未确认进隧道**（橙）：仅出现在 MDM 应用清单里，若未在 ManageEngine 中关联 AppRoute 的 Per-App VPN（VPNUUID），流量不会进隧道，配节点也不生效。
+   - 本地原有规则（如首次安装预置的 Safari / Chrome 等）如果不在上方 MDM 列表里，会归入底部 **「历史本地规则（不支持手动绑定）」**：规则数据**永不自动删除**，仅只读展示；你可手动点「删除保留记录」清理单条（二次确认），不会触碰 MDM 配置。若日后 MDM 列表包含该应用，旧规则自动恢复匹配。
+3. **为每个 MDM 应用选择模式与节点**：
    - 打开该应用的独立开关；
    - 选择分流模式：
      - **直连**：始终走 `DIRECT`；
@@ -240,7 +246,9 @@ AppRoute-iOS/
 ├── AppRoute/                               # 主 App (SwiftUI) 与图标资源
 │   ├── AppRouteApp.swift                   # App 入口
 │   ├── ContentView.swift                   # 4 Tab 主界面（概览/分流/节点/日志）与诊断弹窗
-│   ├── AppRouteSheets.swift                # 订阅导入、本机 VPN 全端口扫描、手动加节点、添加规则弹窗
+│   ├── AppRouteSheets.swift                # 订阅导入、本机 VPN 全端口扫描、手动加节点弹窗
+│   ├── ManageEngineClient.swift            # ManageEngine 云端 OAuth / 本地 API Key 客户端与 Keychain 密钥存储
+│   ├── ManageEngineSettingsSheet.swift     # ManageEngine 授权、选择设备与同步应用设置弹窗
 │   ├── RuleConfigSheet.swift               # 小火箭 .conf 分流规则集管理界面
 │   ├── TrafficAndSubscriptionViews.swift   # 出口分身、流量统计与订阅健康组件
 │   ├── GlassTheme.swift                    # 界面主题与玻璃组件样式

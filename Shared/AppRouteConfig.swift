@@ -99,6 +99,8 @@ public enum AppRouteConstants {
     public static let logFileName = "approute_logs.json"
     public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
+    public static let mdmAppsCacheFileName = "approute_mdm_apps_cache.json"
+    public static let observedTunnelAppsFileName = "approute_observed_tunnel_apps.json"
     public static let directNodeId = "DIRECT"
 }
 
@@ -361,6 +363,92 @@ public struct SubscriptionImportResult {
     }
 }
 
+/// Non-secret ManageEngine connection settings. Secrets (clientSecret / refreshToken / apiKey)
+/// are stored in the main app's Keychain via ManageEngineKeychain, never in this shared JSON.
+public struct MDMAppSourceConfig: Codable, Hashable {
+    /// "cloud" (ManageEngine Cloud via Zoho OAuth) or "onprem" (local server API key)
+    public var authType: String
+    public var cloudBaseURL: String
+    public var oauthAccountsBaseURL: String
+    public var clientId: String
+    public var redirectUri: String
+    public var onPremServerURL: String
+    public var deviceId: String
+    public var deviceName: String
+    public var lastSyncAt: Date?
+
+    public init(
+        authType: String = "cloud",
+        cloudBaseURL: String = "https://www.manageengine.com",
+        oauthAccountsBaseURL: String = "https://accounts.zoho.com",
+        clientId: String = "",
+        redirectUri: String = "https://www.manageengine.com",
+        onPremServerURL: String = "",
+        deviceId: String = "",
+        deviceName: String = "",
+        lastSyncAt: Date? = nil
+    ) {
+        self.authType = authType
+        self.cloudBaseURL = cloudBaseURL
+        self.oauthAccountsBaseURL = oauthAccountsBaseURL
+        self.clientId = clientId
+        self.redirectUri = redirectUri
+        self.onPremServerURL = onPremServerURL
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.lastSyncAt = lastSyncAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case authType, cloudBaseURL, oauthAccountsBaseURL, clientId, redirectUri, onPremServerURL, deviceId, deviceName, lastSyncAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            authType: try c.decodeIfPresent(String.self, forKey: .authType) ?? "cloud",
+            cloudBaseURL: try c.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? "https://www.manageengine.com",
+            oauthAccountsBaseURL: try c.decodeIfPresent(String.self, forKey: .oauthAccountsBaseURL) ?? "https://accounts.zoho.com",
+            clientId: try c.decodeIfPresent(String.self, forKey: .clientId) ?? "",
+            redirectUri: try c.decodeIfPresent(String.self, forKey: .redirectUri) ?? "https://www.manageengine.com",
+            onPremServerURL: try c.decodeIfPresent(String.self, forKey: .onPremServerURL) ?? "",
+            deviceId: try c.decodeIfPresent(String.self, forKey: .deviceId) ?? "",
+            deviceName: try c.decodeIfPresent(String.self, forKey: .deviceName) ?? "",
+            lastSyncAt: try c.decodeIfPresent(Date.self, forKey: .lastSyncAt)
+        )
+    }
+}
+
+public struct ManageEngineAppItem: Codable, Identifiable, Hashable {
+    public var id: String { bundleId.lowercased() }
+    public var bundleId: String
+    public var name: String
+    public var version: String?
+    public var iconURL: String?
+    public var appIdString: String?
+    /// "apps" (repository/associated apps array) or "installed_apps" (installed inventory array)
+    public var sourceGroup: String
+
+    public init(bundleId: String, name: String, version: String? = nil, iconURL: String? = nil, appIdString: String? = nil, sourceGroup: String = "installed_apps") {
+        self.bundleId = bundleId
+        self.name = name
+        self.version = version
+        self.iconURL = iconURL
+        self.appIdString = appIdString
+        self.sourceGroup = sourceGroup
+    }
+}
+
+public struct ObservedTunnelApp: Codable, Hashable {
+    public var bundleId: String
+    public var lastSeenAt: Date
+
+    public init(bundleId: String, lastSeenAt: Date) {
+        self.bundleId = bundleId
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
 public struct AppRouteConfig: Codable {
     public var isEnabled: Bool
     public var nodes: [ProxyNode]
@@ -378,6 +466,7 @@ public struct AppRouteConfig: Codable {
     public var ruleProxyCount: Int
     public var ruleRejectCount: Int
     public var ruleHasGeoIPCN: Bool
+    public var mdmAppSource: MDMAppSourceConfig
 
     private enum CodingKeys: String, CodingKey {
         case isEnabled
@@ -396,6 +485,7 @@ public struct AppRouteConfig: Codable {
         case ruleProxyCount
         case ruleRejectCount
         case ruleHasGeoIPCN
+        case mdmAppSource
     }
 
     public init(
@@ -414,7 +504,8 @@ public struct AppRouteConfig: Codable {
         ruleDirectCount: Int = 0,
         ruleProxyCount: Int = 0,
         ruleRejectCount: Int = 0,
-        ruleHasGeoIPCN: Bool = true
+        ruleHasGeoIPCN: Bool = true,
+        mdmAppSource: MDMAppSourceConfig = MDMAppSourceConfig()
     ) {
         self.isEnabled = isEnabled
         self.nodes = nodes
@@ -432,6 +523,7 @@ public struct AppRouteConfig: Codable {
         self.ruleProxyCount = ruleProxyCount
         self.ruleRejectCount = ruleRejectCount
         self.ruleHasGeoIPCN = ruleHasGeoIPCN
+        self.mdmAppSource = mdmAppSource
     }
 
     public init(from decoder: Decoder) throws {
@@ -454,6 +546,7 @@ public struct AppRouteConfig: Codable {
         self.ruleProxyCount = try c.decodeIfPresent(Int.self, forKey: .ruleProxyCount) ?? 0
         self.ruleRejectCount = try c.decodeIfPresent(Int.self, forKey: .ruleRejectCount) ?? 0
         self.ruleHasGeoIPCN = try c.decodeIfPresent(Bool.self, forKey: .ruleHasGeoIPCN) ?? true
+        self.mdmAppSource = try c.decodeIfPresent(MDMAppSourceConfig.self, forKey: .mdmAppSource) ?? MDMAppSourceConfig()
     }
 
     public static func defaultConfig() -> AppRouteConfig {
@@ -772,6 +865,63 @@ public final class AppRouteStore {
         ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
         try? FileManager.default.removeItem(at: url)
+    }
+
+    public func loadManagedAppsCache() -> [ManageEngineAppItem] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.mdmAppsCacheFileName),
+              let data = try? Data(contentsOf: url),
+              let items = try? decoder.decode([ManageEngineAppItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    @discardableResult
+    public func saveManagedAppsCache(_ items: [ManageEngineAppItem]) -> Bool {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.mdmAppsCacheFileName),
+              let data = try? encoder.encode(items) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
+    public func loadObservedTunnelApps() -> [ObservedTunnelApp] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.observedTunnelAppsFileName),
+              let data = try? Data(contentsOf: url),
+              let items = try? decoder.decode([ObservedTunnelApp].self, from: data) else {
+            return []
+        }
+        return items.sorted { $0.lastSeenAt > $1.lastSeenAt }
+    }
+
+    /// Merges recent flow logs into a persistent observed-app list so short log rotation does not lose tunnel apps.
+    @discardableResult
+    public func mergeObservedTunnelApps(from logs: [FlowLogEntry]) -> [ObservedTunnelApp] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        let url = containerURL()?.appendingPathComponent(AppRouteConstants.observedTunnelAppsFileName)
+        var map: [String: ObservedTunnelApp] = [:]
+        if let url, let data = try? Data(contentsOf: url),
+           let existing = try? decoder.decode([ObservedTunnelApp].self, from: data) {
+            for item in existing where !item.bundleId.isEmpty {
+                map[item.bundleId.lowercased()] = item
+            }
+        }
+        for log in logs {
+            let bid = log.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bid.isEmpty, bid.uppercased() != "SYSTEM" else { continue }
+            let key = bid.lowercased()
+            if let existing = map[key] {
+                if log.timestamp > existing.lastSeenAt { map[key] = ObservedTunnelApp(bundleId: existing.bundleId, lastSeenAt: log.timestamp) }
+            } else {
+                map[key] = ObservedTunnelApp(bundleId: bid, lastSeenAt: log.timestamp)
+            }
+        }
+        let merged = map.values.sorted { $0.lastSeenAt > $1.lastSeenAt }
+        if let url, let data = try? encoder.encode(merged) {
+            try? data.write(to: url, options: .atomic)
+        }
+        return merged
     }
 
     public func loadCompiledRulesJSON() -> String {

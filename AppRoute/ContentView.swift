@@ -40,10 +40,18 @@ private enum LogFilter: String, CaseIterable, Identifiable {
 private enum ActiveSheet: String, Identifiable {
     case importSub
     case addNode
-    case addRule
+    case mdmSource
     case scanLocal
     case diagnostics
     case ruleConfig
+
+    var id: String { rawValue }
+}
+
+private enum MDMAppFilter: String, CaseIterable, Identifiable {
+    case all
+    case inTunnel
+    case notInTunnel
 
     var id: String { rawValue }
 }
@@ -101,6 +109,13 @@ struct ContentView: View {
     @State private var mdmBoundSafariDomains: [String] = []
     @State private var mdmManagerDebugInfo: String = ""
     @State private var observedTunnelAppIDs: [String] = []
+    @State private var mdmManagedApps: [ManageEngineAppItem] = AppRouteStore.shared.loadManagedAppsCache()
+    @State private var isSyncingMDMApps = false
+    @State private var mdmSyncError = ""
+    @State private var mdmAppFilter: MDMAppFilter = .all
+    @State private var mdmAppSearch = ""
+    @State private var pendingDeleteRule: AppSplitRule?
+    @State private var showDeleteRuleAlert = false
     @State private var isTogglingMaster = false
     @State private var toastMessage: String?
 
@@ -206,14 +221,20 @@ struct ContentView: View {
                         selectedTab = .nodes
                         showToast("已添加节点 \(newNode.name)")
                     }
-                case .addRule:
-                    AddRuleSheet(nodes: config.nodes) { newRule in
-                        config.rules.removeAll { $0.bundleId.caseInsensitiveCompare(newRule.bundleId) == .orderedSame }
-                        config.rules.append(newRule)
-                        persistAndNotify(changedBundleId: newRule.bundleId, quiet: true)
-                        selectedTab = .rules
-                        showToast("已添加 \(newRule.displayName)")
-                    }
+                case .mdmSource:
+                    ManageEngineSettingsSheet(
+                        initialSource: config.mdmAppSource,
+                        onSaveSource: { updated in
+                            config.mdmAppSource = updated
+                            AppRouteStore.shared.saveConfig(config)
+                        },
+                        onAppsSynced: { items, skipped in
+                            AppRouteStore.shared.saveManagedAppsCache(items)
+                            mdmManagedApps = items
+                            mdmSyncError = ""
+                            showToast("已同步 \(items.count) 个 MDM 应用")
+                        }
+                    )
                 case .scanLocal:
                     ScanLocalVPNSheet { node, setAsDefault in
                         config.nodes.removeAll { $0.host == node.host && $0.port == node.port }
@@ -433,7 +454,7 @@ struct ContentView: View {
                     quickActionTile("导入订阅", "批量解析节点", "square.and.arrow.down", GlassTheme.accent) { activeSheet = .importSub }
                     quickActionTile("扫描本机 VPN", "协同现有代理", "antenna.radiowaves.left.and.right", GlassTheme.accent) { activeSheet = .scanLocal }
                     quickActionTile("手动添加", "SOCKS5 / HTTP", "server.rack", GlassTheme.accent) { activeSheet = .addNode }
-                    quickActionTile("添加分流", "绑定 App 与节点", "arrow.triangle.branch", GlassTheme.accent) { activeSheet = .addRule }
+                    quickActionTile("MDM 应用同步", "拉取受管 App", "building.2.fill", GlassTheme.accent) { activeSheet = .mdmSource }
                 }
             }
 
@@ -465,7 +486,7 @@ struct ContentView: View {
             GlassCard {
                 GlassSectionHeader(
                     "应用分流",
-                    subtitle: "\(enabledRulesCount) 个启用 / 共 \(config.rules.count) 条规则",
+                    subtitle: "MDM 应用 \(mdmDisplayApps.count) 个 · 不支持 App 内手动绑定",
                     icon: "square.stack.3d.up.fill",
                     iconColor: .secondary
                 ) {
@@ -474,13 +495,13 @@ struct ContentView: View {
                         .foregroundStyle(GlassTheme.accent)
                 }
 
-                if config.rules.isEmpty {
-                    GlassEmptyState(icon: "arrow.triangle.branch", title: "还没有分流规则", message: "添加目标 App 并绑定独立节点即可开始。", color: .orange)
+                if mdmDisplayApps.isEmpty {
+                    GlassEmptyState(icon: "building.2", title: "还没有 MDM 应用列表", message: "连接 ManageEngine 拉取受管应用后在这里显示。", color: .secondary)
                 } else {
                     VStack(spacing: 10) {
-                        ForEach(Array(config.rules.prefix(3))) { rule in
+                        ForEach(Array(mdmDisplayApps.prefix(3))) { item in
                             Button { withAnimation { selectedTab = .rules } } label: {
-                                compactRuleRow(rule)
+                                compactRuleRow(effectiveRule(for: item))
                             }
                             .buttonStyle(.plain)
                         }
@@ -576,7 +597,7 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 10) {
-                    metricTile("分流应用", "\(enabledRulesCount)/\(config.rules.count)", "app.fill", GlassTheme.accent)
+                    metricTile("MDM 应用", "\(mdmDisplayApps.count)", "app.fill", GlassTheme.accent)
                     metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.accent)
                     metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.accent)
                 }
@@ -634,12 +655,12 @@ struct ContentView: View {
 
     private var rulesPage: some View {
         scrollPage {
-            pageTitle("应用分流", subtitle: "每个 App 独立选择出站路径") {
-                Button { activeSheet = .addRule } label: {
-                    Label("添加", systemImage: "plus")
-                        .labelStyle(.titleAndIcon)
+            pageTitle("应用分流", subtitle: "绑定由 MDM 下发，此处配置各应用出站策略") {
+                Button { activeSheet = .mdmSource } label: {
+                    Label("MDM 设置", systemImage: "gearshape")
+                        .font(.caption.weight(.semibold))
                 }
-                .glassButton(prominent: true, tint: GlassTheme.accent)
+                .glassButton(tint: GlassTheme.accent)
             }
 
             if !config.isEnabled {
@@ -689,86 +710,274 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack {
-                Text("分流规则")
-                    .font(.headline)
-                Spacer()
-                Text("\(enabledRulesCount) 个开启")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 2)
+            rulesListSection
+        }
+    }
 
-            if config.rules.isEmpty {
-                GlassCard {
-                    GlassEmptyState(icon: "arrow.triangle.branch", title: "暂无应用规则", message: "从常用 App 预设快速添加，或手动填写 Bundle ID。", color: .orange)
-                    Button { activeSheet = .addRule } label: {
-                        Label("添加第一条规则", systemImage: "plus.circle.fill")
-                            .frame(maxWidth: .infinity)
+    // MARK: - MDM-driven rules list
+
+    private var tunnelConfirmedLowerSet: Set<String> {
+        Set((mdmBoundAppIDs + observedTunnelAppIDs).map { $0.lowercased() })
+    }
+
+    /// Full MDM app universe: from ManageEngine API cache once synced; otherwise falls back to readable system/observed IDs.
+    private var mdmDisplayApps: [ManageEngineAppItem] {
+        if !mdmManagedApps.isEmpty {
+            return mdmManagedApps
+        }
+        var result: [ManageEngineAppItem] = []
+        var seen = Set<String>()
+        for bid in mdmBoundAppIDs + observedTunnelAppIDs {
+            let key = bid.lowercased()
+            guard !key.isEmpty, !seen.contains(key) else { continue }
+            seen.add(key)
+            let knownName = matchingRule(for: bid)?.displayName ?? Self.presetName(for: bid) ?? bid
+            result.append(ManageEngineAppItem(bundleId: bid, name: knownName, sourceGroup: "system"))
+        }
+        return result
+    }
+
+    private var visibleMDMDisplayApps: [ManageEngineAppItem] {
+        let kw = mdmAppSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mdmDisplayApps.filter { item in
+            let inTunnel = tunnelConfirmedLowerSet.contains(item.bundleId.lowercased())
+            switch mdmAppFilter {
+            case .all: break
+            case .inTunnel: if !inTunnel { return false }
+            case .notInTunnel: if inTunnel { return false }
+            }
+            guard !kw.isEmpty else { return true }
+            return item.name.lowercased().contains(kw) || item.bundleId.lowercased().contains(kw)
+        }
+    }
+
+    private var orphanLocalRules: [AppSplitRule] {
+        let universe = Set(mdmDisplayApps.map { $0.bundleId.lowercased() })
+        return config.rules.filter { !universe.contains($0.bundleId.lowercased()) }
+    }
+
+    private func effectiveRule(for item: ManageEngineAppItem) -> AppSplitRule {
+        if let existing = matchingRule(for: item.bundleId) {
+            return existing
+        }
+        return AppSplitRule(
+            displayName: item.name,
+            bundleId: item.bundleId,
+            targetNodeId: config.defaultNodeId,
+            routeMode: config.defaultRouteMode,
+            enabled: true
+        )
+    }
+
+    private func hasCustomRule(for item: ManageEngineAppItem) -> Bool {
+        matchingRule(for: item.bundleId) != nil
+    }
+
+    private func mutateMDMAppRule(_ item: ManageEngineAppItem, _ change: (inout AppSplitRule) -> Void) {
+        var working = effectiveRule(for: item)
+        change(&working)
+        config.rules.removeAll { $0.bundleId.caseInsensitiveCompare(item.bundleId) == .orderedSame }
+        config.rules.append(working)
+        persistAndNotify(changedBundleId: item.bundleId, quiet: true)
+    }
+
+    private var rulesListSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    GlassSectionHeader(
+                        "MDM 应用列表",
+                        subtitle: "不支持在 App 内手动绑定或添加 App，应用由 MDM 下发",
+                        icon: "building.2.fill",
+                        iconColor: GlassTheme.accent
+                    ) {
+                        Text("\(mdmDisplayApps.count) 个")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                     }
-                    .glassButton(prominent: true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if config.mdmAppSource.deviceId.isEmpty || mdmManagedApps.isEmpty {
+                            Text("尚未拉取 ManageEngine 全量应用列表，当前展示系统 VPN 可读绑定与近期实际进隧道的 App。点击「连接 / 选设备」或「从 MDM 同步应用」即可展示全部受管 App。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            HStack {
+                                Text("设备：\(config.mdmAppSource.deviceName.isEmpty ? config.mdmAppSource.deviceId : config.mdmAppSource.deviceName)")
+                                    .font(.caption.weight(.medium))
+                                Spacer()
+                                if let last = config.mdmAppSource.lastSyncAt {
+                                    Text("同步于 \(Self.shortDateTimeFormatter.string(from: last))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !mdmManagedApps.isEmpty {
+                                Text("「已进入隧道」表示系统 appRules 或实际进扩展记录中见过；标橙「未确认进隧道」的 App 若未在 MDM 关联到 Per-App VPN，即使配了节点也不会生效。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button { activeSheet = .mdmSource } label: {
+                            Label("连接 / 选设备", systemImage: "server.rack")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(tint: GlassTheme.accent)
+
+                        Button { syncMDMAppsNow() } label: {
+                            HStack(spacing: 6) {
+                                if isSyncingMDMApps { ProgressView().controlSize(.small) }
+                                Text(isSyncingMDMApps ? "同步中…" : "从 MDM 同步应用")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: true, tint: GlassTheme.accent)
+                        .disabled(isSyncingMDMApps)
+                    }
+
+                    if !mdmSyncError.isEmpty {
+                        Text(mdmSyncError)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    GlassSegmentedControl(
+                        options: [
+                            .init(value: MDMAppFilter.all, title: "全部 (\(mdmDisplayApps.count))"),
+                            .init(value: MDMAppFilter.inTunnel, title: "已进隧道"),
+                            .init(value: MDMAppFilter.notInTunnel, title: "未确认进隧道")
+                        ],
+                        selection: $mdmAppFilter
+                    )
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("搜索应用名称或 Bundle ID", text: $mdmAppSearch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    .padding(10)
+                    .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            if visibleMDMDisplayApps.isEmpty {
+                GlassCard {
+                    GlassEmptyState(
+                        icon: "building.2",
+                        title: mdmDisplayApps.isEmpty ? "暂无 MDM 应用" : "没有匹配的应用",
+                        message: mdmDisplayApps.isEmpty ? "点击上方「连接 / 选设备」配置 ManageEngine 并拉取应用列表。" : "换个关键词或切换上方筛选条件试试。",
+                        color: .secondary
+                    )
                 }
             } else {
-                ForEach(config.rules) { rule in
-                    ruleCard(rule)
+                ForEach(visibleMDMDisplayApps) { item in
+                    mdmAppRuleCard(item)
+                }
+            }
+
+            if !orphanLocalRules.isEmpty {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("历史本地规则（\(orphanLocalRules.count)）", systemImage: "tray.full")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("不支持手动绑定")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.12), in: Capsule())
+                        }
+
+                        Text("这些是你之前填写、但不在上方 MDM 列表中的规则。规则数据不会删除，仅作只读保留；若该 App 未在 MDM 中下发绑定，规则不会生效。在 MDM 中包含它后会自动恢复匹配。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        ForEach(Array(orphanLocalRules.enumerated()), id: \.element.id) { idx, rule in
+                            orphanRuleRow(rule)
+                            if idx < orphanLocalRules.count - 1 {
+                                Divider().overlay(Color.primary.opacity(0.08))
+                            }
+                        }
+                    }
+                }
+                .alert("删除此条本地保留规则？", isPresented: $showDeleteRuleAlert, presenting: pendingDeleteRule) { rule in
+                    Button("仅删除本地规则", role: .destructive) {
+                        config.rules.removeAll { $0.id == rule.id }
+                        persistAndNotify(changedBundleId: rule.bundleId, quiet: true)
+                        showToast("已删除本地保留规则 \(rule.displayName)（MDM 不受影响）")
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: { rule in
+                    Text("只会删除本机保存的 \(rule.displayName) (\(rule.bundleId)) 这条规则记录，不会修改或删除 MDM 的任何配置。")
                 }
             }
         }
     }
 
-    private func ruleCard(_ item: AppSplitRule) -> some View {
+    private func mdmAppRuleCard(_ item: ManageEngineAppItem) -> some View {
+        let effective = effectiveRule(for: item)
+        let inTunnel = tunnelConfirmedLowerSet.contains(item.bundleId.lowercased())
+        let hasRule = hasCustomRule(for: item)
+
         let enabledBinding = Binding<Bool>(
-            get: {
-                config.rules.first(where: { $0.id == item.id })?.enabled ?? item.enabled
-            },
+            get: { self.matchingRule(for: item.bundleId)?.enabled ?? effective.enabled },
             set: { newValue in
-                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
-                config.rules[idx].enabled = newValue
-                persistAndNotify(changedBundleId: item.bundleId)
+                self.mutateMDMAppRule(item) { $0.enabled = newValue }
             }
         )
         let modeBinding = Binding<RouteMode>(
-            get: {
-                config.rules.first(where: { $0.id == item.id })?.routeMode ?? item.routeMode
-            },
+            get: { self.matchingRule(for: item.bundleId)?.routeMode ?? effective.routeMode },
             set: { newMode in
-                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
-                if newMode != .direct && config.nodes.isEmpty {
-                    showToast("请先导入或添加至少一个代理节点")
+                if newMode != .direct && self.config.nodes.isEmpty {
+                    self.showToast("请先导入或添加至少一个代理节点")
                     return
                 }
-                config.rules[idx].routeMode = newMode
-                if newMode == .direct {
-                    config.rules[idx].targetNodeId = AppRouteConstants.directNodeId
-                } else if config.rules[idx].targetNodeId == AppRouteConstants.directNodeId, let first = ProxyNode.preferredDefault(from: config.nodes) {
-                    config.rules[idx].targetNodeId = first.id
+                self.mutateMDMAppRule(item) { rule in
+                    rule.routeMode = newMode
+                    if newMode == .direct {
+                        rule.targetNodeId = AppRouteConstants.directNodeId
+                    } else if rule.targetNodeId == AppRouteConstants.directNodeId, let first = ProxyNode.preferredDefault(from: self.config.nodes) {
+                        rule.targetNodeId = first.id
+                    }
                 }
-                persistAndNotify(changedBundleId: item.bundleId)
             }
         )
         let targetNodeBinding = Binding<String>(
-            get: {
-                config.rules.first(where: { $0.id == item.id })?.targetNodeId ?? item.targetNodeId
-            },
+            get: { self.matchingRule(for: item.bundleId)?.targetNodeId ?? effective.targetNodeId },
             set: { newValue in
-                guard let idx = config.rules.firstIndex(where: { $0.id == item.id }) else { return }
-                config.rules[idx].targetNodeId = newValue
-                if newValue == AppRouteConstants.directNodeId {
-                    config.rules[idx].routeMode = .direct
-                } else if config.rules[idx].routeMode == .direct {
-                    config.rules[idx].routeMode = .rule
+                self.mutateMDMAppRule(item) { rule in
+                    rule.targetNodeId = newValue
+                    if newValue == AppRouteConstants.directNodeId {
+                        rule.routeMode = .direct
+                    } else if rule.routeMode == .direct {
+                        rule.routeMode = .rule
+                    }
                 }
-                persistAndNotify(changedBundleId: item.bundleId)
             }
         )
 
         return GlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    appBadgeIcon(for: item.bundleId)
+                    mdmAppIcon(item, size: 42)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(item.displayName)
+                        Text(item.name)
                             .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
                         Text(item.bundleId)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -780,6 +989,28 @@ struct ContentView: View {
                         .tint(GlassTheme.accent)
                 }
 
+                HStack(spacing: 8) {
+                    Text(inTunnel ? "已进入隧道" : "未确认进隧道")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(inTunnel ? GlassTheme.mint : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((inTunnel ? GlassTheme.mint : Color.orange).opacity(0.12), in: Capsule())
+                    Text(hasRule ? "独立策略" : "跟随默认回退")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(hasRule ? GlassTheme.accent : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((hasRule ? GlassTheme.accent : Color.secondary).opacity(0.10), in: Capsule())
+                    if let ver = item.version, !ver.isEmpty {
+                        Spacer()
+                        Text("v\(ver)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+
                 GlassSegmentedControl(
                     options: [
                         .init(value: RouteMode.direct, title: "直连"),
@@ -789,35 +1020,139 @@ struct ContentView: View {
                     selection: modeBinding,
                     tint: GlassTheme.accent
                 )
-                .disabled(!item.enabled)
-                .opacity(item.enabled ? 1 : 0.45)
+                .disabled(!effective.enabled)
+                .opacity(effective.enabled ? 1 : 0.45)
 
                 Divider().overlay(Color.primary.opacity(0.08))
 
                 HStack(spacing: 10) {
-                    Text(item.routeMode == .rule ? "代理节点" : "出站节点")
+                    Text(effective.routeMode == .rule ? "代理节点" : "出站节点")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if item.routeMode == .direct {
+                    if effective.routeMode == .direct {
                         Text("直连 (DIRECT)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     } else {
                         nodeMenu(selection: targetNodeBinding, showsProtocol: false, compact: true, includeDirect: false)
-                            .disabled(!item.enabled)
-                            .opacity(item.enabled ? 1 : 0.45)
+                            .disabled(!effective.enabled)
+                            .opacity(effective.enabled ? 1 : 0.45)
                     }
-                    Button(role: .destructive) { deleteRule(item) } label: {
-                        Image(systemName: "trash")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(GlassTheme.coral)
-                            .frame(width: 32, height: 32)
-                            .background(GlassTheme.coral.opacity(0.11), in: Circle())
+                    if hasRule {
+                        Button("恢复默认") {
+                            self.config.rules.removeAll { $0.bundleId.caseInsensitiveCompare(item.bundleId) == .orderedSame }
+                            self.persistAndNotify(changedBundleId: item.bundleId, quiet: true)
+                            self.showToast("已恢复 \(item.name) 为默认回退策略")
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("删除 \(item.displayName) 规则")
                 }
+            }
+        }
+    }
+
+    private func orphanRuleRow(_ rule: AppSplitRule) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                appBadgeIcon(for: rule.bundleId, size: 36)
+                    .opacity(0.7)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(rule.displayName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(rule.bundleId)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("保留配置：" + ruleRouteSummary(rule))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(role: .destructive) {
+                    pendingDeleteRule = rule
+                    showDeleteRuleAlert = true
+                } label: {
+                    Label("删除保留记录", systemImage: "trash")
+                        .font(.caption2)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .opacity(0.85)
+    }
+
+    @ViewBuilder
+    private func mdmAppIcon(_ item: ManageEngineAppItem, size: CGFloat) -> some View {
+        if let urlStr = item.iconURL, !urlStr.isEmpty, let url = URL(string: urlStr) {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                default:
+                    appBadgeIcon(for: item.bundleId, size: size)
+                }
+            }
+        } else {
+            appBadgeIcon(for: item.bundleId, size: size)
+        }
+    }
+
+    private static func presetName(for bundleId: String) -> String? {
+        let map: [String: String] = [
+            "com.openai.chat": "ChatGPT",
+            "com.anthropic.claude": "Claude",
+            "com.google.gemini": "Gemini",
+            "ai.x.grokapp": "Grok",
+            "com.atebits.tweetie2": "X (Twitter)",
+            "com.twitter.twitter": "X (Twitter)",
+            "com.reddit.reddit": "Reddit",
+            "ph.telegra.telegraph": "Telegram",
+            "com.google.ios.youtube": "YouTube"
+        ]
+        return map[bundleId.lowercased()]
+    }
+
+    private static let shortDateTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        return df
+    }()
+
+    private func syncMDMAppsNow() {
+        if config.mdmAppSource.deviceId.isEmpty {
+            activeSheet = .mdmSource
+            return
+        }
+        isSyncingMDMApps = true
+        mdmSyncError = ""
+        let snapshot = config.mdmAppSource
+        Task { @MainActor in
+            do {
+                let result = try await ManageEngineAPIClient.shared.fetchDeviceApps(config: snapshot)
+                AppRouteStore.shared.saveManagedAppsCache(result.apps)
+                mdmManagedApps = result.apps
+                config.mdmAppSource.lastSyncAt = Date()
+                AppRouteStore.shared.saveConfig(config)
+                isSyncingMDMApps = false
+                showToast("已从 MDM 同步 \(result.apps.count) 个应用")
+            } catch {
+                isSyncingMDMApps = false
+                mdmSyncError = error.localizedDescription
+                showToast("同步失败，可点「连接 / 选设备」检查授权")
             }
         }
     }
@@ -1645,10 +1980,10 @@ struct ContentView: View {
                 }
                 let list = managers ?? []
                 mdmManagers = list
-                mdmManagerDebugInfo = list.isEmpty ? "" : list.map { String(describing: $0) }.joined(separator: "\n\n")
-                mdmBoundAppIDs = Self.extractBoundAppIdentifiers(from: list)
+                mdmManagerDebugInfo = list.isEmpty ? "" : (list.map { String(describing: $0) }.joined(separator: "\n\n") + "\n\n--- 运行时字段扫描 ---\n" + AppRouteRuntimeDiagnostics(list))
+                mdmBoundAppIDs = AppRouteExtractVPNBoundIdentifiers(list)
                 var safariDomains: [String] = []
-                for domain in Self.extractSafariDomains(from: list) where !domain.isEmpty {
+                for domain in AppRouteExtractVPNSafariDomains(list) where !domain.isEmpty {
                     if !safariDomains.contains(domain) { safariDomains.append(domain) }
                 }
                 mdmBoundSafariDomains = safariDomains
@@ -1679,63 +2014,10 @@ struct ContentView: View {
         }
     }
 
-    /// `appRules` and `safariDomains` on NETunnelProviderManager are marked unavailable on iOS SDK,
-    /// so access them dynamically via KVC guarded by responds(to:) (no crash if selector is absent).
-    private static func dynamicValue(_ object: Any, key: String) -> Any? {
-        if let obj = object as? NSObject {
-            let selector = NSSelectorFromString(key)
-            if obj.responds(to: selector) {
-                return obj.value(forKey: key)
-            }
-        }
-        for child in Mirror(reflecting: object).children where child.label == key {
-            return child.value
-        }
-        return nil
-    }
-
-    private static func extractBoundAppIdentifiers(from managers: [NEAppProxyProviderManager]) -> [String] {
-        var result: [String] = []
-        for manager in managers {
-            guard let rules = dynamicValue(manager, key: "appRules") as? [AnyObject] else { continue }
-            for rule in rules {
-                let raw = dynamicValue(rule, key: "matchSigningIdentifier") as? String
-                var identifier = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if identifier.isEmpty,
-                   let path = dynamicValue(rule, key: "matchPath") as? String,
-                   path.contains(".app") {
-                    identifier = (path as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
-                }
-                if !identifier.isEmpty, !result.contains(identifier) {
-                    result.append(identifier)
-                }
-            }
-        }
-        return result
-    }
-
-    private static func extractSafariDomains(from managers: [NEAppProxyProviderManager]) -> [String] {
-        var result: [String] = []
-        for manager in managers {
-            if let domains = dynamicValue(manager, key: "safariDomains") as? [String] {
-                for domain in domains where !result.contains(domain) {
-                    result.append(domain)
-                }
-            }
-        }
-        return result
-    }
-
+    /// Persistent merge of apps that have actually sent flows into the extension (survives short log rotation).
     private func refreshObservedTunnelApps() {
-        let logs = AppRouteStore.shared.loadLogs().sorted { $0.timestamp > $1.timestamp }
-        var seen: [String] = []
-        for log in logs {
-            let bid = log.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bid.isEmpty, bid.uppercased() != "SYSTEM", !seen.contains(bid) else { continue }
-            seen.append(bid)
-            if seen.count >= 12 { break }
-        }
-        observedTunnelAppIDs = seen
+        let merged = AppRouteStore.shared.mergeObservedTunnelApps(from: AppRouteStore.shared.loadLogs())
+        observedTunnelAppIDs = merged.map(\.bundleId)
     }
 
     private func matchingRule(for bundleId: String) -> AppSplitRule? {
