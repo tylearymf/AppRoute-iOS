@@ -704,14 +704,15 @@ struct ContentView: View {
         Set(mdmBoundAppIDs.map { $0.lowercased() })
     }
 
-    /// Apps bound in the MDM-delivered VPN profile (read via NEAppProxyProviderManager runtime fields),
-    /// supplemented by apps actually observed entering the tunnel. No MDM server API involved.
+    /// Apps bound in the MDM-delivered VPN profile. Only falls back to observed non-extension apps
+    /// when profile bindings could not be read. Auxiliary extension processes are never listed.
     private var mdmDisplayApps: [ManageEngineAppItem] {
         var result: [ManageEngineAppItem] = []
         var seen = Set<String>()
-        for bid in mdmBoundAppIDs + observedTunnelAppIDs {
+        let sourceIDs = mdmBoundAppIDs.isEmpty ? observedTunnelAppIDs : mdmBoundAppIDs
+        for bid in sourceIDs {
             let key = bid.lowercased()
-            guard !key.isEmpty, !seen.contains(key) else { continue }
+            guard !key.isEmpty, !seen.contains(key), !AppRouteStore.isAuxiliaryAppExtension(bid) else { continue }
             seen.insert(key)
             let knownName = matchingRule(for: bid)?.displayName ?? Self.presetName(for: bid) ?? bid
             result.append(ManageEngineAppItem(bundleId: bid, name: knownName, sourceGroup: "profile"))
@@ -725,7 +726,7 @@ struct ContentView: View {
             let inTunnel = profileBoundLowerSet.contains(item.bundleId.lowercased())
             switch mdmAppFilter {
             case .all: break
-            case .inTunnel: if !inTunnel { return false }
+            case .inTunnel: if matchingRule(for: item.bundleId) == nil { return false }
             case .notInTunnel: if inTunnel { return false }
             }
             guard !kw.isEmpty else { return true }
@@ -779,7 +780,7 @@ struct ContentView: View {
                     }
 
                     if !mdmBoundAppIDs.isEmpty {
-                        Text("已从系统 VPN 配置读到 \(mdmBoundAppIDs.count) 个描述文件绑定 App，并补充实际进过隧道的 App。MDM 后台修改关联后，点右上角「重新读取」刷新（系统同步描述文件可能有几秒延迟）。")
+                        Text("已精确读取系统 VPN 描述文件绑定的 \(mdmBoundAppIDs.count) 个 App（与系统设置「包含的 App」一致）。App 的分享/通知扩展小进程不会混入列表；MDM 后台改关联后点「重新读取」刷新。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -811,8 +812,7 @@ struct ContentView: View {
                     GlassSegmentedControl(
                         options: [
                             .init(value: MDMAppFilter.all, title: "全部 (\(mdmDisplayApps.count))"),
-                            .init(value: MDMAppFilter.inTunnel, title: "已绑定"),
-                            .init(value: MDMAppFilter.notInTunnel, title: "观测补充")
+                            .init(value: MDMAppFilter.inTunnel, title: "已配策略")
                         ],
                         selection: $mdmAppFilter
                     )

@@ -201,7 +201,7 @@ open AppRoute.xcodeproj
 切换到 AppRoute 底部 **「分流」** Tab。应用绑定关系完全由 MDM 下发，**不支持在 App 内手动添加或绑定 App**：
 1. **直接读取描述文件已绑定的 App（无需配置任何 MDM 服务器账号 / API）**：
    - 列表来源为 `NEAppProxyProviderManager.loadAllFromPreferences` 加载到的系统 VPN 配置，并通过运行时字段（`appRules` KVC / ivar 扫描，兼容 `NSSet`）提取其中已绑定的 App Bundle ID；iOS 沙盒不允许 App 直接打开 `.mobileconfig` 原文件，这是系统提供的配置读取通道。
-   - 部分 iOS 版本会对 `appRules` 的 getter 与 ivar 返回 `nil`，但 `-[NEAppProxyProviderManager description]` 描述文本仍完整包含 `appRules = ( matchSigningIdentifier = ... )`——桥接层会自动从 `description` 文本正则解析出全部 Bundle ID 作为兜底；若仍无结果，列表会补充**实际进过隧道的 App**（来自扩展流量观测并持久化保存）。
+   - 部分 iOS 版本会对 `appRules` 的 getter 与 ivar 返回 `nil`，但 `-[NEAppProxyProviderManager description]` 描述文本仍完整包含 `appRules = ( matchSigningIdentifier = ... )`——桥接层会自动从 `description` 文本正则解析出全部 Bundle ID 作为兜底；读不到绑定时的兜底：仅当描述文件绑定完全读不到时，列表才展示**实际进过隧道的主 App**（自动剔除 `ShareExtension` / `NotificationServiceExtension` 等扩展子进程；一旦读到描述文件绑定，主列表严格只显示描述文件里的 App）。
    - MDM 后台刚调整关联时，点击分流页右上角 **「重新读取」** 即可重新加载系统 VPN 配置。
 2. **理解「描述文件已绑定 / 隧道观测补充」与历史保留规则**：
    - **描述文件已绑定**（绿）：出现在系统 VPN 配置的 `appRules` 中；**隧道观测补充**（橙）：未在可读 `appRules` 中返回、但实际进入过扩展隧道（例如刚改规则尚未被 App 识别，或系统未开放绑定列表字段）。若某 App 实际未关联 Per-App VPN（VPNUUID），流量不会进隧道，配节点也不会生效。

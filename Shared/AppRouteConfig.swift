@@ -877,6 +877,13 @@ public final class AppRouteStore {
         return items.sorted { $0.lastSeenAt > $1.lastSeenAt }
     }
 
+    /// Share / notification / widget / keyboard extensions run in separate processes with their own
+    /// bundle IDs (e.g. `com.atebits.Tweetie2.ShareExtension`); they are not standalone user apps.
+    public static func isAuxiliaryAppExtension(_ bundleId: String) -> Bool {
+        let last = (bundleId.split(separator: ".").last.map(String.init) ?? bundleId).lowercased()
+        return last.hasSuffix("extension") || last.contains("widget") || last.hasSuffix("appex")
+    }
+
     /// Merges recent flow logs into a persistent observed-app list so short log rotation does not lose tunnel apps.
     @discardableResult
     public func mergeObservedTunnelApps(from logs: [FlowLogEntry]) -> [ObservedTunnelApp] {
@@ -885,13 +892,13 @@ public final class AppRouteStore {
         var map: [String: ObservedTunnelApp] = [:]
         if let url, let data = try? Data(contentsOf: url),
            let existing = try? decoder.decode([ObservedTunnelApp].self, from: data) {
-            for item in existing where !item.bundleId.isEmpty {
+            for item in existing where !item.bundleId.isEmpty && !Self.isAuxiliaryAppExtension(item.bundleId) {
                 map[item.bundleId.lowercased()] = item
             }
         }
         for log in logs {
             let bid = log.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bid.isEmpty, bid.uppercased() != "SYSTEM" else { continue }
+            guard !bid.isEmpty, bid.uppercased() != "SYSTEM", !Self.isAuxiliaryAppExtension(bid) else { continue }
             let key = bid.lowercased()
             if let existing = map[key] {
                 if log.timestamp > existing.lastSeenAt { map[key] = ObservedTunnelApp(bundleId: existing.bundleId, lastSeenAt: log.timestamp) }
