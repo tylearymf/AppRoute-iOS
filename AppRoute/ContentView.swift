@@ -97,6 +97,9 @@ struct ContentView: View {
     @State private var mdmProviderId = "-"
     @State private var mdmManagers: [NEAppProxyProviderManager] = []
     @State private var systemOnDemandEnabled = false
+    @State private var mdmBoundAppIDs: [String] = []
+    @State private var mdmBoundSafariDomains: [String] = []
+    @State private var observedTunnelAppIDs: [String] = []
     @State private var isTogglingMaster = false
     @State private var toastMessage: String?
 
@@ -1237,6 +1240,8 @@ struct ContentView: View {
                             }
                         }
 
+                        mdmBoundAppsCard
+
                         GlassCard {
                             VStack(spacing: 14) {
                                 Toggle(isOn: $config.rejectQUIC443) {
@@ -1279,6 +1284,10 @@ struct ContentView: View {
             }
             .navigationTitle("诊断与高级设置")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                refreshAll()
+                refreshObservedTunnelApps()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     GlassCloseButton { activeSheet = nil }
@@ -1621,16 +1630,25 @@ struct ContentView: View {
 
         appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
 
+        refreshObservedTunnelApps()
         NEAppProxyProviderManager.loadAllFromPreferences { managers, error in
             DispatchQueue.main.async {
                 if let error {
                     managerStatusText = "加载错误: \(error.localizedDescription)"
                     mdmManagers = []
+                    mdmBoundAppIDs = []
+                    mdmBoundSafariDomains = []
                     vpnStatus = .invalid
                     return
                 }
                 let list = managers ?? []
                 mdmManagers = list
+                mdmBoundAppIDs = Self.extractBoundAppIdentifiers(from: list)
+                var safariDomains: [String] = []
+                for domain in list.flatMap({ $0.safariDomains ?? [] }) where !domain.isEmpty {
+                    if !safariDomains.contains(domain) { safariDomains.append(domain) }
+                }
+                mdmBoundSafariDomains = safariDomains
                 if list.isEmpty {
                     managerStatusText = "权限正常 ✅（待安装 MDM 描述文件）"
                     mdmProviderId = "-"
@@ -1650,6 +1668,164 @@ struct ContentView: View {
                                 lastDisconnectErrorText = "[\(ns.domain):\(ns.code)] \(ns.localizedDescription)"
                             } else {
                                 lastDisconnectErrorText = "无"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func extractBoundAppIdentifiers(from managers: [NEAppProxyProviderManager]) -> [String] {
+        var result: [String] = []
+        for rule in managers.flatMap({ $0.appRules ?? [] }) {
+            let identifier = rule.matchSigningIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !identifier.isEmpty, !result.contains(identifier) {
+                result.append(identifier)
+            }
+        }
+        return result
+    }
+
+    private func refreshObservedTunnelApps() {
+        let logs = AppRouteStore.shared.loadLogs().sorted { $0.timestamp > $1.timestamp }
+        var seen: [String] = []
+        for log in logs {
+            let bid = log.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bid.isEmpty, bid.uppercased() != "SYSTEM", !seen.contains(bid) else { continue }
+            seen.append(bid)
+            if seen.count >= 12 { break }
+        }
+        observedTunnelAppIDs = seen
+    }
+
+    private func matchingRule(for bundleId: String) -> AppSplitRule? {
+        config.rules.first { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }
+    }
+
+    @ViewBuilder
+    private var mdmBoundAppsCard: some View {
+        let boundLower = Set(mdmBoundAppIDs.map { $0.lowercased() })
+        let unboundRules = mdmBoundAppIDs.isEmpty ? [] : config.rules.filter {
+            $0.enabled && !boundLower.contains($0.bundleId.lowercased())
+        }
+
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("MDM 绑定应用对照", systemImage: "square.stack.3d.up.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GlassTheme.accent)
+                    Spacer()
+                    Text(mdmManagers.isEmpty ? "无 MDM 配置" : "\(mdmBoundAppIDs.count) 个已绑定")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("对比系统 VPN 里显示的已绑定应用与本 App 的分流规则，检查哪些 App 会被系统送进隧道。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if mdmManagers.isEmpty {
+                    Text("尚未检测到 MDM Per-App VPN 描述文件，安装并下发后会在这里列出已绑定 App。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if mdmBoundAppIDs.isEmpty {
+                    Text("系统未在 appRules 中返回可读的绑定 App 列表（部分 MDM/iOS 版本将关联信息保存在非公开字段）。可结合下方「近期进入扩展的 App」判断绑定是否生效。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(mdmBoundAppIDs.enumerated()), id: \.element) { idx, bid in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: matchingRule(for: bid)?.enabled == true ? "checkmark.circle.fill" : "info.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(matchingRule(for: bid)?.enabled == true ? GlassTheme.mint : Color.secondary)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(matchingRule(for: bid)?.displayName ?? bid)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(bid)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 8)
+                                if let rule = matchingRule(for: bid) {
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text(rule.enabled ? ruleRouteSummary(rule) : "分流规则已停用")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(rule.enabled ? Color.primary : GlassTheme.coral)
+                                        Text(rule.enabled ? "已绑定 · 已配策略" : "已绑定 · 规则停用")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text("默认回退策略")
+                                            .font(.caption2.weight(.medium))
+                                        Text("已绑定 · 未单独配置")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 8)
+                            if idx < mdmBoundAppIDs.count - 1 {
+                                Divider().overlay(Color.primary.opacity(0.06))
+                            }
+                        }
+                    }
+                }
+
+                if !unboundRules.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("App 已配规则、但未出现在上方 MDM 绑定列表（这些 App 可能不会进隧道）：")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(GlassTheme.coral)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(unboundRules) { rule in
+                            Text("• \(rule.displayName) (\(rule.bundleId))")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(GlassTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if !mdmBoundSafariDomains.isEmpty {
+                    Divider().overlay(Color.primary.opacity(0.08))
+                    diagnosticRow(
+                        label: "Safari 域名规则 (\(mdmBoundSafariDomains.count))",
+                        value: mdmBoundSafariDomains.joined(separator: ", ")
+                    )
+                }
+
+                Divider().overlay(Color.primary.opacity(0.08))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("近期进入过扩展的 App（按转发日志，最多 12 个）")
+                        .font(.caption.weight(.medium))
+                    if observedTunnelAppIDs.isEmpty {
+                        Text("暂无流量日志。打开绑定 App 产生网络请求后，这里会出现对应的 Bundle ID，可用来验证是否真的进了隧道。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(observedTunnelAppIDs, id: \.self) { bid in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("•")
+                                    .font(.caption2)
+                                    .foregroundStyle(GlassTheme.mint)
+                                Text(bid)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
