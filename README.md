@@ -199,13 +199,13 @@ open AppRoute.xcodeproj
 
 #### 5.2 配置按应用分流与规则集
 切换到 AppRoute 底部 **「分流」** Tab。应用绑定关系完全由 MDM 下发，**不支持在 App 内手动添加或绑定 App**：
-1. **连接 ManageEngine 拉取全量受管应用（推荐）**：
-   - 点击分流页右上角 **「MDM 设置」**（或「连接 / 选设备」），选择 **云端版 OAuth**（Zoho Self Client + 只读权限 `MDMOnDemand.MDMInventory.READ`，授权后自动保存长期 refresh_token，密钥仅存放在本机 Keychain）或 **本地部署 API Key**。
-   - 拉取设备列表后点选你的 iPhone 完成一次绑定，再点击 **「从 MDM 同步应用」** 即可展示 ManageEngine 下发的**全部**受管 App（不截断，含官方名称、图标与 Bundle ID）。
-   - 未配置 API 时，列表暂时展示系统 VPN 可读取的绑定 App 与近期实际进入扩展的 App（后者持久化合并，不会被短日志覆盖）。
-2. **理解「已进入隧道」与历史保留规则**：
-   - **已进入隧道**（绿）：出现在系统 VPN `appRules` 或实际进过扩展的 App 记录中；**未确认进隧道**（橙）：仅出现在 MDM 应用清单里，若未在 ManageEngine 中关联 AppRoute 的 Per-App VPN（VPNUUID），流量不会进隧道，配节点也不生效。
-   - 本地原有规则（如首次安装预置的 Safari / Chrome 等）如果不在上方 MDM 列表里，会归入底部 **「历史本地规则（不支持手动绑定）」**：规则数据**永不自动删除**，仅只读展示；你可手动点「删除保留记录」清理单条（二次确认），不会触碰 MDM 配置。若日后 MDM 列表包含该应用，旧规则自动恢复匹配。
+1. **直接读取描述文件已绑定的 App（无需配置任何 MDM 服务器账号 / API）**：
+   - 列表来源为 `NEAppProxyProviderManager.loadAllFromPreferences` 加载到的系统 VPN 配置，并通过运行时字段（`appRules` / ivar 扫描）提取其中已绑定的 App Bundle ID；iOS 沙盒不允许 App 直接打开 `.mobileconfig` 原文件，这是系统提供的配置读取通道。
+   - 若部分 iOS 版本 / MDM 下发方式不在运行时暴露 `appRules`，列表会自动补充**实际进过隧道的 App**（来自扩展流量观测并持久化保存，不会被短日志覆盖），并给出橙色说明，方便到「诊断详情」查看运行时字段扫描结果。
+   - MDM 后台刚调整关联时，点击分流页右上角 **「重新读取」** 即可重新加载系统 VPN 配置。
+2. **理解「描述文件已绑定 / 隧道观测补充」与历史保留规则**：
+   - **描述文件已绑定**（绿）：出现在系统 VPN 配置的 `appRules` 中；**隧道观测补充**（橙）：未在可读 `appRules` 中返回、但实际进入过扩展隧道（例如刚改规则尚未被 App 识别，或系统未开放绑定列表字段）。若某 App 实际未关联 Per-App VPN（VPNUUID），流量不会进隧道，配节点也不会生效。
+   - 本地原有规则如果不在上方绑定列表里，会归入底部 **「历史本地规则（不支持手动绑定）」**：规则数据**永不自动删除**，仅只读展示；你可手动点「删除保留记录」清理单条（二次确认），不会触碰 MDM 配置。若日后描述文件中绑定了该应用，旧规则自动恢复匹配。
 3. **为每个 MDM 应用选择模式与节点**：
    - 打开该应用的独立开关；
    - 选择分流模式：
@@ -247,8 +247,7 @@ AppRoute-iOS/
 │   ├── AppRouteApp.swift                   # App 入口
 │   ├── ContentView.swift                   # 4 Tab 主界面（概览/分流/节点/日志）与诊断弹窗
 │   ├── AppRouteSheets.swift                # 订阅导入、本机 VPN 全端口扫描、手动加节点弹窗
-│   ├── ManageEngineClient.swift            # ManageEngine 云端 OAuth / 本地 API Key 客户端与 Keychain 密钥存储
-│   ├── ManageEngineSettingsSheet.swift     # ManageEngine 授权、选择设备与同步应用设置弹窗
+│   ├── AppRouteBridge 调用                  # 通过 Shared/AppRouteBridge.h/.m 运行时安全读取描述文件 appRules
 │   ├── RuleConfigSheet.swift               # 小火箭 .conf 分流规则集管理界面
 │   ├── TrafficAndSubscriptionViews.swift   # 出口分身、流量统计与订阅健康组件
 │   ├── GlassTheme.swift                    # 界面主题与玻璃组件样式

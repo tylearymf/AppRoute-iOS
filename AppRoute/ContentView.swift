@@ -40,7 +40,6 @@ private enum LogFilter: String, CaseIterable, Identifiable {
 private enum ActiveSheet: String, Identifiable {
     case importSub
     case addNode
-    case mdmSource
     case scanLocal
     case diagnostics
     case ruleConfig
@@ -109,9 +108,6 @@ struct ContentView: View {
     @State private var mdmBoundSafariDomains: [String] = []
     @State private var mdmManagerDebugInfo: String = ""
     @State private var observedTunnelAppIDs: [String] = []
-    @State private var mdmManagedApps: [ManageEngineAppItem] = AppRouteStore.shared.loadManagedAppsCache()
-    @State private var isSyncingMDMApps = false
-    @State private var mdmSyncError = ""
     @State private var mdmAppFilter: MDMAppFilter = .all
     @State private var mdmAppSearch = ""
     @State private var pendingDeleteRule: AppSplitRule?
@@ -221,20 +217,6 @@ struct ContentView: View {
                         selectedTab = .nodes
                         showToast("已添加节点 \(newNode.name)")
                     }
-                case .mdmSource:
-                    ManageEngineSettingsSheet(
-                        initialSource: config.mdmAppSource,
-                        onSaveSource: { updated in
-                            config.mdmAppSource = updated
-                            AppRouteStore.shared.saveConfig(config)
-                        },
-                        onAppsSynced: { items, skipped in
-                            AppRouteStore.shared.saveManagedAppsCache(items)
-                            mdmManagedApps = items
-                            mdmSyncError = ""
-                            showToast("已同步 \(items.count) 个 MDM 应用")
-                        }
-                    )
                 case .scanLocal:
                     ScanLocalVPNSheet { node, setAsDefault in
                         config.nodes.removeAll { $0.host == node.host && $0.port == node.port }
@@ -454,7 +436,7 @@ struct ContentView: View {
                     quickActionTile("导入订阅", "批量解析节点", "square.and.arrow.down", GlassTheme.accent) { activeSheet = .importSub }
                     quickActionTile("扫描本机 VPN", "协同现有代理", "antenna.radiowaves.left.and.right", GlassTheme.accent) { activeSheet = .scanLocal }
                     quickActionTile("手动添加", "SOCKS5 / HTTP", "server.rack", GlassTheme.accent) { activeSheet = .addNode }
-                    quickActionTile("MDM 应用同步", "拉取受管 App", "building.2.fill", GlassTheme.accent) { activeSheet = .mdmSource }
+                    quickActionTile("重读绑定应用", "读取描述文件", "arrow.clockwise", GlassTheme.accent) { reloadProfileBoundApps() }
                 }
             }
 
@@ -486,7 +468,7 @@ struct ContentView: View {
             GlassCard {
                 GlassSectionHeader(
                     "应用分流",
-                    subtitle: "MDM 应用 \(mdmDisplayApps.count) 个 · 不支持 App 内手动绑定",
+                    subtitle: "描述文件绑定 \(mdmDisplayApps.count) 个 · 不支持 App 内手动绑定",
                     icon: "square.stack.3d.up.fill",
                     iconColor: .secondary
                 ) {
@@ -496,7 +478,7 @@ struct ContentView: View {
                 }
 
                 if mdmDisplayApps.isEmpty {
-                    GlassEmptyState(icon: "building.2", title: "还没有 MDM 应用列表", message: "连接 ManageEngine 拉取受管应用后在这里显示。", color: .secondary)
+                    GlassEmptyState(icon: "building.2", title: "还没读到绑定应用", message: "确认 MDM Per-App VPN 描述文件已关联 App 后，点上方「重读绑定应用」或右上角刷新。", color: .secondary)
                 } else {
                     VStack(spacing: 10) {
                         ForEach(Array(mdmDisplayApps.prefix(3))) { item in
@@ -597,7 +579,7 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 10) {
-                    metricTile("MDM 应用", "\(mdmDisplayApps.count)", "app.fill", GlassTheme.accent)
+                    metricTile("已绑定应用", "\(mdmDisplayApps.count)", "app.fill", GlassTheme.accent)
                     metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.accent)
                     metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.accent)
                 }
@@ -655,9 +637,9 @@ struct ContentView: View {
 
     private var rulesPage: some View {
         scrollPage {
-            pageTitle("应用分流", subtitle: "绑定由 MDM 下发，此处配置各应用出站策略") {
-                Button { activeSheet = .mdmSource } label: {
-                    Label("MDM 设置", systemImage: "gearshape")
+            pageTitle("应用分流", subtitle: "直接读取描述文件已绑定的 App 配置出站策略") {
+                Button { reloadProfileBoundApps() } label: {
+                    Label("重新读取", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                 }
                 .glassButton(tint: GlassTheme.accent)
@@ -716,15 +698,13 @@ struct ContentView: View {
 
     // MARK: - MDM-driven rules list
 
-    private var tunnelConfirmedLowerSet: Set<String> {
-        Set((mdmBoundAppIDs + observedTunnelAppIDs).map { $0.lowercased() })
+    private var profileBoundLowerSet: Set<String> {
+        Set(mdmBoundAppIDs.map { $0.lowercased() })
     }
 
-    /// Full MDM app universe: from ManageEngine API cache once synced; otherwise falls back to readable system/observed IDs.
+    /// Apps bound in the MDM-delivered VPN profile (read via NEAppProxyProviderManager runtime fields),
+    /// supplemented by apps actually observed entering the tunnel. No MDM server API involved.
     private var mdmDisplayApps: [ManageEngineAppItem] {
-        if !mdmManagedApps.isEmpty {
-            return mdmManagedApps
-        }
         var result: [ManageEngineAppItem] = []
         var seen = Set<String>()
         for bid in mdmBoundAppIDs + observedTunnelAppIDs {
@@ -732,7 +712,7 @@ struct ContentView: View {
             guard !key.isEmpty, !seen.contains(key) else { continue }
             seen.insert(key)
             let knownName = matchingRule(for: bid)?.displayName ?? Self.presetName(for: bid) ?? bid
-            result.append(ManageEngineAppItem(bundleId: bid, name: knownName, sourceGroup: "system"))
+            result.append(ManageEngineAppItem(bundleId: bid, name: knownName, sourceGroup: "profile"))
         }
         return result
     }
@@ -740,7 +720,7 @@ struct ContentView: View {
     private var visibleMDMDisplayApps: [ManageEngineAppItem] {
         let kw = mdmAppSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return mdmDisplayApps.filter { item in
-            let inTunnel = tunnelConfirmedLowerSet.contains(item.bundleId.lowercased())
+            let inTunnel = profileBoundLowerSet.contains(item.bundleId.lowercased())
             switch mdmAppFilter {
             case .all: break
             case .inTunnel: if !inTunnel { return false }
@@ -786,8 +766,8 @@ struct ContentView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     GlassSectionHeader(
-                        "MDM 应用列表",
-                        subtitle: "不支持在 App 内手动绑定或添加 App，应用由 MDM 下发",
+                        "描述文件绑定应用",
+                        subtitle: "直接读取本机 VPN 描述文件已绑定的 App，不支持 App 内手动绑定或添加",
                         icon: "building.2.fill",
                         iconColor: GlassTheme.accent
                     ) {
@@ -796,64 +776,41 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        if config.mdmAppSource.deviceId.isEmpty || mdmManagedApps.isEmpty {
-                            Text("尚未拉取 ManageEngine 全量应用列表，当前展示系统 VPN 可读绑定与近期实际进隧道的 App。点击「连接 / 选设备」或「从 MDM 同步应用」即可展示全部受管 App。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            HStack {
-                                Text("设备：\(config.mdmAppSource.deviceName.isEmpty ? config.mdmAppSource.deviceId : config.mdmAppSource.deviceName)")
-                                    .font(.caption.weight(.medium))
-                                Spacer()
-                                if let last = config.mdmAppSource.lastSyncAt {
-                                    Text("同步于 \(Self.shortDateTimeFormatter.string(from: last))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            if !mdmManagedApps.isEmpty {
-                                Text("「已进入隧道」表示系统 appRules 或实际进扩展记录中见过；标橙「未确认进隧道」的 App 若未在 MDM 关联到 Per-App VPN，即使配了节点也不会生效。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
+                    if !mdmBoundAppIDs.isEmpty {
+                        Text("已从系统 VPN 配置读到 \(mdmBoundAppIDs.count) 个描述文件绑定 App，并补充实际进过隧道的 App。MDM 后台修改关联后，点右上角「重新读取」刷新（系统同步描述文件可能有几秒延迟）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(mdmManagers.isEmpty
+                            ? "尚未检测到 MDM Per-App VPN 配置。请先通过 MDM 下发并安装 AppRoute 的 Per-App VPN 描述文件。"
+                            : "系统已加载 VPN 配置，但未在公开/运行时 appRules 字段中返回可读的应用列表（部分 iOS 版本或 MDM 下发方式会这样）。下方先列出实际进过隧道的 App 作为补充；可在「诊断」里查看运行时字段扫描结果。")
+                            .font(.caption2)
+                            .foregroundStyle(mdmManagers.isEmpty ? Color.secondary : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     HStack(spacing: 10) {
-                        Button { activeSheet = .mdmSource } label: {
-                            Label("连接 / 选设备", systemImage: "server.rack")
+                        Button { reloadProfileBoundApps() } label: {
+                            Label("重新读取", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButton(prominent: true, tint: GlassTheme.accent)
+
+                        Button { activeSheet = .diagnostics } label: {
+                            Label("诊断详情", systemImage: "stethoscope")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
                         .glassButton(tint: GlassTheme.accent)
-
-                        Button { syncMDMAppsNow() } label: {
-                            HStack(spacing: 6) {
-                                if isSyncingMDMApps { ProgressView().controlSize(.small) }
-                                Text(isSyncingMDMApps ? "同步中…" : "从 MDM 同步应用")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .glassButton(prominent: true, tint: GlassTheme.accent)
-                        .disabled(isSyncingMDMApps)
-                    }
-
-                    if !mdmSyncError.isEmpty {
-                        Text(mdmSyncError)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     GlassSegmentedControl(
                         options: [
                             .init(value: MDMAppFilter.all, title: "全部 (\(mdmDisplayApps.count))"),
-                            .init(value: MDMAppFilter.inTunnel, title: "已进隧道"),
-                            .init(value: MDMAppFilter.notInTunnel, title: "未确认进隧道")
+                            .init(value: MDMAppFilter.inTunnel, title: "已绑定"),
+                            .init(value: MDMAppFilter.notInTunnel, title: "观测补充")
                         ],
                         selection: $mdmAppFilter
                     )
@@ -874,8 +831,8 @@ struct ContentView: View {
                 GlassCard {
                     GlassEmptyState(
                         icon: "building.2",
-                        title: mdmDisplayApps.isEmpty ? "暂无 MDM 应用" : "没有匹配的应用",
-                        message: mdmDisplayApps.isEmpty ? "点击上方「连接 / 选设备」配置 ManageEngine 并拉取应用列表。" : "换个关键词或切换上方筛选条件试试。",
+                        title: mdmDisplayApps.isEmpty ? "暂未读到已绑定的 App" : "没有匹配的应用",
+                        message: mdmDisplayApps.isEmpty ? "点上方「重新读取」刷新系统 VPN 配置；若系统不开放 appRules 字段，打开任一已绑定 App 产生流量后，这里会通过隧道观测自动出现。" : "换个关键词或切换上方筛选条件试试。",
                         color: .secondary
                     )
                 }
@@ -901,7 +858,7 @@ struct ContentView: View {
                                 .background(Color.orange.opacity(0.12), in: Capsule())
                         }
 
-                        Text("这些是你之前填写、但不在上方 MDM 列表中的规则。规则数据不会删除，仅作只读保留；若该 App 未在 MDM 中下发绑定，规则不会生效。在 MDM 中包含它后会自动恢复匹配。")
+                        Text("这些是你之前填写、但不在上方描述文件绑定列表中的规则。规则数据不会自动删除，仅作只读保留；若该 App 未在描述文件中绑定，规则不会生效。在描述文件中绑定后会自动恢复匹配。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -930,7 +887,7 @@ struct ContentView: View {
 
     private func mdmAppRuleCard(_ item: ManageEngineAppItem) -> some View {
         let effective = effectiveRule(for: item)
-        let inTunnel = tunnelConfirmedLowerSet.contains(item.bundleId.lowercased())
+        let inTunnel = profileBoundLowerSet.contains(item.bundleId.lowercased())
         let hasRule = hasCustomRule(for: item)
 
         let enabledBinding = Binding<Bool>(
@@ -990,7 +947,7 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text(inTunnel ? "已进入隧道" : "未确认进隧道")
+                    Text(inTunnel ? "描述文件已绑定" : "隧道观测补充")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(inTunnel ? GlassTheme.mint : .orange)
                         .padding(.horizontal, 8)
@@ -1126,35 +1083,9 @@ struct ContentView: View {
         return map[bundleId.lowercased()]
     }
 
-    private static let shortDateTimeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "MM-dd HH:mm"
-        return df
-    }()
-
-    private func syncMDMAppsNow() {
-        if config.mdmAppSource.deviceId.isEmpty {
-            activeSheet = .mdmSource
-            return
-        }
-        isSyncingMDMApps = true
-        mdmSyncError = ""
-        let snapshot = config.mdmAppSource
-        Task { @MainActor in
-            do {
-                let result = try await ManageEngineAPIClient.shared.fetchDeviceApps(config: snapshot)
-                AppRouteStore.shared.saveManagedAppsCache(result.apps)
-                mdmManagedApps = result.apps
-                config.mdmAppSource.lastSyncAt = Date()
-                AppRouteStore.shared.saveConfig(config)
-                isSyncingMDMApps = false
-                showToast("已从 MDM 同步 \(result.apps.count) 个应用")
-            } catch {
-                isSyncingMDMApps = false
-                mdmSyncError = error.localizedDescription
-                showToast("同步失败，可点「连接 / 选设备」检查授权")
-            }
-        }
+    private func reloadProfileBoundApps() {
+        refreshAll()
+        showToast("正在重新读取系统 VPN 描述文件绑定…")
     }
 
     private var defaultRouteControls: some View {

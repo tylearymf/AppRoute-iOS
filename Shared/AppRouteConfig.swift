@@ -99,7 +99,6 @@ public enum AppRouteConstants {
     public static let logFileName = "approute_logs.json"
     public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
-    public static let mdmAppsCacheFileName = "approute_mdm_apps_cache.json"
     public static let observedTunnelAppsFileName = "approute_observed_tunnel_apps.json"
     public static let directNodeId = "DIRECT"
 }
@@ -363,62 +362,7 @@ public struct SubscriptionImportResult {
     }
 }
 
-/// Non-secret ManageEngine connection settings. Secrets (clientSecret / refreshToken / apiKey)
-/// are stored in the main app's Keychain via ManageEngineKeychain, never in this shared JSON.
-public struct MDMAppSourceConfig: Codable, Hashable {
-    /// "cloud" (ManageEngine Cloud via Zoho OAuth) or "onprem" (local server API key)
-    public var authType: String
-    public var cloudBaseURL: String
-    public var oauthAccountsBaseURL: String
-    public var clientId: String
-    public var redirectUri: String
-    public var onPremServerURL: String
-    public var deviceId: String
-    public var deviceName: String
-    public var lastSyncAt: Date?
-
-    public init(
-        authType: String = "cloud",
-        cloudBaseURL: String = "https://www.manageengine.com",
-        oauthAccountsBaseURL: String = "https://accounts.zoho.com",
-        clientId: String = "",
-        redirectUri: String = "https://www.manageengine.com",
-        onPremServerURL: String = "",
-        deviceId: String = "",
-        deviceName: String = "",
-        lastSyncAt: Date? = nil
-    ) {
-        self.authType = authType
-        self.cloudBaseURL = cloudBaseURL
-        self.oauthAccountsBaseURL = oauthAccountsBaseURL
-        self.clientId = clientId
-        self.redirectUri = redirectUri
-        self.onPremServerURL = onPremServerURL
-        self.deviceId = deviceId
-        self.deviceName = deviceName
-        self.lastSyncAt = lastSyncAt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case authType, cloudBaseURL, oauthAccountsBaseURL, clientId, redirectUri, onPremServerURL, deviceId, deviceName, lastSyncAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            authType: try c.decodeIfPresent(String.self, forKey: .authType) ?? "cloud",
-            cloudBaseURL: try c.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? "https://www.manageengine.com",
-            oauthAccountsBaseURL: try c.decodeIfPresent(String.self, forKey: .oauthAccountsBaseURL) ?? "https://accounts.zoho.com",
-            clientId: try c.decodeIfPresent(String.self, forKey: .clientId) ?? "",
-            redirectUri: try c.decodeIfPresent(String.self, forKey: .redirectUri) ?? "https://www.manageengine.com",
-            onPremServerURL: try c.decodeIfPresent(String.self, forKey: .onPremServerURL) ?? "",
-            deviceId: try c.decodeIfPresent(String.self, forKey: .deviceId) ?? "",
-            deviceName: try c.decodeIfPresent(String.self, forKey: .deviceName) ?? "",
-            lastSyncAt: try c.decodeIfPresent(Date.self, forKey: .lastSyncAt)
-        )
-    }
-}
-
+/// App row model for the routing list, sourced from profile-bound VPN rules and tunnel observations.
 public struct ManageEngineAppItem: Codable, Identifiable, Hashable {
     public var id: String { bundleId.lowercased() }
     public var bundleId: String
@@ -466,7 +410,6 @@ public struct AppRouteConfig: Codable {
     public var ruleProxyCount: Int
     public var ruleRejectCount: Int
     public var ruleHasGeoIPCN: Bool
-    public var mdmAppSource: MDMAppSourceConfig
 
     private enum CodingKeys: String, CodingKey {
         case isEnabled
@@ -485,7 +428,6 @@ public struct AppRouteConfig: Codable {
         case ruleProxyCount
         case ruleRejectCount
         case ruleHasGeoIPCN
-        case mdmAppSource
     }
 
     public init(
@@ -504,8 +446,7 @@ public struct AppRouteConfig: Codable {
         ruleDirectCount: Int = 0,
         ruleProxyCount: Int = 0,
         ruleRejectCount: Int = 0,
-        ruleHasGeoIPCN: Bool = true,
-        mdmAppSource: MDMAppSourceConfig = MDMAppSourceConfig()
+        ruleHasGeoIPCN: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.nodes = nodes
@@ -523,7 +464,6 @@ public struct AppRouteConfig: Codable {
         self.ruleProxyCount = ruleProxyCount
         self.ruleRejectCount = ruleRejectCount
         self.ruleHasGeoIPCN = ruleHasGeoIPCN
-        self.mdmAppSource = mdmAppSource
     }
 
     public init(from decoder: Decoder) throws {
@@ -546,7 +486,6 @@ public struct AppRouteConfig: Codable {
         self.ruleProxyCount = try c.decodeIfPresent(Int.self, forKey: .ruleProxyCount) ?? 0
         self.ruleRejectCount = try c.decodeIfPresent(Int.self, forKey: .ruleRejectCount) ?? 0
         self.ruleHasGeoIPCN = try c.decodeIfPresent(Bool.self, forKey: .ruleHasGeoIPCN) ?? true
-        self.mdmAppSource = try c.decodeIfPresent(MDMAppSourceConfig.self, forKey: .mdmAppSource) ?? MDMAppSourceConfig()
     }
 
     public static func defaultConfig() -> AppRouteConfig {
@@ -865,24 +804,6 @@ public final class AppRouteStore {
         ioLock.lock(); defer { ioLock.unlock() }
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
         try? FileManager.default.removeItem(at: url)
-    }
-
-    public func loadManagedAppsCache() -> [ManageEngineAppItem] {
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.mdmAppsCacheFileName),
-              let data = try? Data(contentsOf: url),
-              let items = try? decoder.decode([ManageEngineAppItem].self, from: data) else {
-            return []
-        }
-        return items
-    }
-
-    @discardableResult
-    public func saveManagedAppsCache(_ items: [ManageEngineAppItem]) -> Bool {
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.mdmAppsCacheFileName),
-              let data = try? encoder.encode(items) else { return false }
-        return (try? data.write(to: url, options: .atomic)) != nil
     }
 
     public func loadObservedTunnelApps() -> [ObservedTunnelApp] {
