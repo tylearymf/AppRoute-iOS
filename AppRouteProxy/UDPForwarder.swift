@@ -288,19 +288,32 @@ final class UDPFlowSession {
         }
     }
 
-    private static func isPrivateOrLocalIP(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower.hasPrefix("10.") || lower.hasPrefix("192.168.") || lower.hasPrefix("169.254.") || lower.hasPrefix("127.") {
-            return true
-        }
-        if lower.hasPrefix("172.") {
-            let parts = lower.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+    static func isPrivateOrLocalIP(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let b = withUnsafeBytes(of: &v4) { Array($0) }
+            switch b[0] {
+            case 10, 127, 224...239:
                 return true
+            case 172:
+                return (16...31).contains(b[1])
+            case 192:
+                return b[1] == 168
+            case 169:
+                return b[1] == 254
+            default:
+                return b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255
             }
         }
-        if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower == "::1" || lower == "::" {
-            return true
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let b = withUnsafeBytes(of: &v6) { Array($0) }
+            if b[0] == 0xff || (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) {
+                return true
+            }
+            let isLoopback = b.dropLast().allSatisfy { $0 == 0 } && b[15] == 1
+            let isUnspecified = b.allSatisfy { $0 == 0 }
+            return isLoopback || isUnspecified
         }
         return false
     }

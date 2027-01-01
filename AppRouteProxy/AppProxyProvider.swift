@@ -331,7 +331,12 @@ final class AppProxyProvider: NEAppProxyProvider {
         let params = NWParameters.tcp
         let routeLabel: String
 
-        if let node = route.node, let socksUser = route.socksUsername {
+        if Self.isPrivateOrLocalEndpoint(targetEndpoint) {
+            // Private/loopback/link-local/multicast TCP destinations always go native direct,
+            // regardless of route mode (prevents LAN traffic from hitting remote proxy nodes).
+            params.preferNoProxies = true
+            routeLabel = "DIRECT (本地)"
+        } else if let node = route.node, let socksUser = route.socksUsername {
             if ApproutecoreIsRunning(), let socksPort = Network.NWEndpoint.Port(rawValue: localSocksPort) {
                 let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
                 var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
@@ -499,6 +504,22 @@ final class AppProxyProvider: NEAppProxyProvider {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "probe" else { return nil }
         return obj["nodeID"] as? String ?? ""
+    }
+
+    private static func isPrivateOrLocalEndpoint(_ endpoint: Network.NWEndpoint) -> Bool {
+        guard case let .hostPort(host, _) = endpoint else { return false }
+        let hostStr: String
+        switch host {
+        case .name(let name, _):
+            hostStr = name
+        case .ipv4(let addr):
+            hostStr = "\(addr)"
+        case .ipv6(let addr):
+            hostStr = "\(addr)"
+        @unknown default:
+            hostStr = "\(host)"
+        }
+        return UDPFlowSession.isPrivateOrLocalIP(hostStr)
     }
 
     private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String)? {
