@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import NetworkExtension
 import Network
+import AppRouteCore
 
 /// Handles a single NEAppProxyUDPFlow, forwarding datagrams either through the embedded
 /// sing-box SOCKS5 UDP Associate relay or directly via NWConnection(.udp), with optional
