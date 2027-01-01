@@ -1461,7 +1461,7 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if !compact {
-                    let isFailure = log.status.contains("未连通") || log.status.contains("异常断连") || log.status.contains("失败")
+                    let isFailure = log.status.contains("未连通") || log.status.contains("异常断连") || log.status.contains("失败") || log.status.contains("无回包")
                     Text(log.status)
                         .font(.caption2.weight(isFailure ? .semibold : .medium))
                         .foregroundStyle(isFailure ? GlassTheme.coral : .secondary)

@@ -525,6 +525,15 @@ final class AppProxyProvider: NEAppProxyProvider {
             }
         }
 
+        func reportEmptyRemoteClose() {
+            pumpLock.lock()
+            let down = downloadedBytes
+            pumpLock.unlock()
+            if down < 64 {
+                onEarlyError("远端建连后未返回数据即关闭 (下行\(down)B)")
+            }
+        }
+
         func readFromRemote() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
                 if let data, !data.isEmpty {
@@ -537,6 +546,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                             abortBoth(writeErr)
                         } else if isComplete {
                             flow.closeWriteWithError(nil)
+                            reportEmptyRemoteClose()
                             if lifecycle.markRemoteReadClosed() {
                                 connection.cancel()
                             }
@@ -548,6 +558,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                     abortBoth(err)
                 } else if isComplete {
                     flow.closeWriteWithError(nil)
+                    reportEmptyRemoteClose()
                     if lifecycle.markRemoteReadClosed() {
                         connection.cancel()
                     }

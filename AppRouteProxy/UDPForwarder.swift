@@ -27,6 +27,10 @@ final class UDPFlowSession {
     private var lastActivityTime = ProcessInfo.processInfo.systemUptime
     private var idleTimer: DispatchSourceTimer?
     private var lastDNSFailureLogAt: TimeInterval = 0
+    private var proxiedSentCount = 0
+    private var proxiedReplyCount = 0
+    private var lastProxiedTarget = ""
+    private var didLogSilentUDP = false
 
     private var effectiveRouteLabel: String {
         if socksUsername != nil {
@@ -136,6 +140,8 @@ final class UDPFlowSession {
         pendingPackets.removeAll()
         lock.unlock()
 
+        reportSilentUDPIfNeeded(force: true)
+
         timer?.cancel()
         ctrl?.cancel()
         relay?.cancel()
@@ -223,6 +229,11 @@ final class UDPFlowSession {
     }
 
     private func writeDatagramToApp(_ data: Data, host: String, port: UInt16) {
+        if port != 53 {
+            lock.lock()
+            proxiedReplyCount += 1
+            lock.unlock()
+        }
         if #available(iOS 18.0, *) {
             if let nwPort = Network.NWEndpoint.Port(rawValue: port) {
                 let ep = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(host), port: nwPort)
@@ -283,10 +294,59 @@ final class UDPFlowSession {
         }
 
         if let socksUser = socksUsername, useSingBox {
+            lock.lock()
+            proxiedSentCount += 1
+            lastProxiedTarget = "\(host):\(port)"
+            let shouldScheduleCheck = proxiedSentCount == 1
+            lock.unlock()
+            if shouldScheduleCheck {
+                queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                    self?.reportSilentUDPIfNeeded(force: false)
+                }
+            }
             sendViaSocks5UDP(username: socksUser, host: host, port: port, payload: data)
         } else {
             sendDirectUDP(host: host, port: port, payload: data)
         }
+    }
+
+    private func reportSilentUDPIfNeeded(force: Bool) {
+        lock.lock()
+        if didLogSilentUDP || socksUsername == nil || !useSingBox || (!force && isClosed) {
+            lock.unlock()
+            return
+        }
+        guard proxiedSentCount >= 3, proxiedReplyCount == 0 else {
+            lock.unlock()
+            return
+        }
+        didLogSilentUDP = true
+        let target = lastProxiedTarget
+        let sent = proxiedSentCount
+        let label = routeLabel
+        lock.unlock()
+
+        Self.logSilentUDPThrottled(bundleId: bundleId, target: target, sent: sent, routeLabel: label)
+    }
+
+    private static let silentUDPLock = NSLock()
+    private static var lastSilentUDPTimes: [String: TimeInterval] = [:]
+
+    private static func logSilentUDPThrottled(bundleId: String, target: String, sent: Int, routeLabel: String) {
+        guard !target.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let key = "\(bundleId)|\(target)"
+        silentUDPLock.lock()
+        let last = lastSilentUDPTimes[key] ?? 0
+        guard now - last > 30 else {
+            silentUDPLock.unlock()
+            return
+        }
+        lastSilentUDPTimes[key] = now
+        silentUDPLock.unlock()
+        AppRouteStore.shared.enqueueLog(
+            FlowLogEntry(bundleId: bundleId, destination: target, routedVia: routeLabel, status: "UDP无回包(发\(sent)收0)")
+        )
     }
 
     private static let dnsLogLock = NSLock()
