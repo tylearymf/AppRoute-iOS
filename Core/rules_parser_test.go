@@ -84,6 +84,22 @@ func TestInjectCompiledRulesProducesValidSingBoxOptions(t *testing.T) {
 	}
 }
 
+func TestInlineRuleSetSplitsConditionTypesAsORItems(t *testing.T) {
+	rs := buildInlineRuleSet("sr-test-direct", []string{"exact.example.com"}, []string{"baidu.com"}, []string{"baidu"}, []string{"183.2.0.0/16"})
+	if rs == nil {
+		t.Fatal("expected non-nil inline rule set")
+	}
+	rules, ok := rs["rules"].([]map[string]any)
+	if !ok || len(rules) != 4 {
+		t.Fatalf("expected 4 separate OR rule items, got %#v", rs["rules"])
+	}
+	for i, item := range rules {
+		if len(item) != 1 {
+			t.Fatalf("rule item %d must contain exactly 1 condition key (not AND-ed), got %#v", i, item)
+		}
+	}
+}
+
 func TestParserEdgeCases(t *testing.T) {
 	// HTTPS proxy must enable TLS
 	out, err := ParseSubscription("https://user:pass@proxy.example.com#HTTPS+Node")

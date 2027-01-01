@@ -285,27 +285,31 @@ func InjectCompiledRulesIntoSingBox(baseConfigJSON string, compiledRuleJSON stri
 	return string(out), nil
 }
 
+// buildInlineRuleSet emits SEPARATE rule items for domain, domain_suffix, domain_keyword and ip_cidr.
+// In sing-box, multiple keys inside ONE rule object are AND-ed together, whereas items in a rule_set's
+// "rules" array are OR-ed. Keeping each condition type in its own item restores Shadowrocket OR semantics
+// (and lets domain rules match without forcing DNS resolution just to evaluate ip_cidr).
 func buildInlineRuleSet(tag string, domains, suffixes, keywords, cidrs []string) map[string]any {
-	rule := map[string]any{}
+	items := make([]map[string]any, 0, 4)
 	if len(domains) > 0 {
-		rule["domain"] = domains
+		items = append(items, map[string]any{"domain": domains})
 	}
 	if len(suffixes) > 0 {
-		rule["domain_suffix"] = suffixes
+		items = append(items, map[string]any{"domain_suffix": suffixes})
 	}
 	if len(keywords) > 0 {
-		rule["domain_keyword"] = keywords
+		items = append(items, map[string]any{"domain_keyword": keywords})
 	}
 	if len(cidrs) > 0 {
-		rule["ip_cidr"] = cidrs
+		items = append(items, map[string]any{"ip_cidr": cidrs})
 	}
-	if len(rule) == 0 {
+	if len(items) == 0 {
 		return nil
 	}
 	return map[string]any{
 		"type":  "inline",
 		"tag":   tag,
-		"rules": []map[string]any{rule},
+		"rules": items,
 	}
 }
 
