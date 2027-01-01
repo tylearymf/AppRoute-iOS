@@ -10,14 +10,38 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
+type dnsCacheItem struct {
+	resp      []byte
+	expiresAt time.Time
+}
+
+type dnsFlight struct {
+	done chan struct{}
+	resp []byte
+	err  error
+}
+
+var (
+	dnsCacheMu sync.Mutex
+	dnsCache   = make(map[string]dnsCacheItem)
+
+	dnsFlightMu sync.Mutex
+	dnsFlights  = make(map[string]*dnsFlight)
+
+	dnsTransMu sync.Mutex
+	dnsTrans   = make(map[string]*http.Transport)
+
+	dnsUpstreamSem = make(chan struct{}, 12)
+)
+
 // ResolveDoH answers a raw DNS query packet (base64-encoded application/dns-message) via
-// DNS-over-HTTPS, dialing the DoH endpoint through the local sing-box SOCKS5 inbound over TCP
-// (with RFC1929 auth). Uses string/base64 + int signature to match gomobile's most reliable
-// binding types (identical shape to ParseShadowrocketConf / ProbeProxyPort).
-// Returns a base64-encoded DNS response packet.
+// DNS-over-HTTPS through the bound node's local SOCKS5 inbound, with caching, concurrent
+// query coalescing (singleflight), persistent HTTP connections, and a fast direct public-DNS
+// UDP fallback so DNS never blackholes just because the selected proxy node is down.
 func ResolveDoH(dnsPacketB64 string, username string, password string, socksPort int) (string, error) {
 	dnsPacket, err := base64.StdEncoding.DecodeString(dnsPacketB64)
 	if err != nil {
@@ -26,40 +50,137 @@ func ResolveDoH(dnsPacketB64 string, username string, password string, socksPort
 	if len(dnsPacket) < 12 {
 		return "", fmt.Errorf("invalid dns query packet (%d bytes)", len(dnsPacket))
 	}
-	if socksPort <= 0 || socksPort > 65535 {
-		return "", fmt.Errorf("invalid socks port %d", socksPort)
+
+	// Cache key uses question section + opcode bits (ignoring transaction ID at [0:2]).
+	key := string(dnsPacket[2:4]) + "|" + string(dnsPacket[12:])
+
+	if resp, ok := lookupDNSCache(key, dnsPacket); ok {
+		return base64.StdEncoding.EncodeToString(resp), nil
 	}
 
-	socksAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort))
-	endpoints := []string{
-		"https://cloudflare-dns.com/dns-query",
-		"https://dns.google/dns-query",
-	}
-
-	var lastErr error
-	for _, ep := range endpoints {
-		respData, err := dohQueryOnce(ep, dnsPacket, username, password, socksAddr)
-		if err == nil {
-			return base64.StdEncoding.EncodeToString(respData), nil
+	// Singleflight: coalesce concurrent identical queries into one upstream fetch.
+	dnsFlightMu.Lock()
+	if fl, exists := dnsFlights[key]; exists {
+		dnsFlightMu.Unlock()
+		<-fl.done
+		if fl.err != nil {
+			return "", fl.err
 		}
-		lastErr = err
+		resp := cloneWithID(fl.resp, dnsPacket)
+		return base64.StdEncoding.EncodeToString(resp), nil
 	}
-	return "", lastErr
+	fl := &dnsFlight{done: make(chan struct{})}
+	dnsFlights[key] = fl
+	dnsFlightMu.Unlock()
+
+	resp, fetchErr := fetchDNSWithFallback(dnsPacket, username, password, socksPort)
+
+	dnsFlightMu.Lock()
+	fl.resp, fl.err = resp, fetchErr
+	delete(dnsFlights, key)
+	dnsFlightMu.Unlock()
+	close(fl.done)
+
+	if fetchErr != nil {
+		return "", fetchErr
+	}
+	storeDNSCache(key, resp)
+	return base64.StdEncoding.EncodeToString(resp), nil
 }
 
-func dohQueryOnce(endpoint string, dnsPacket []byte, username, password, socksAddr string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
+func lookupDNSCache(key string, query []byte) ([]byte, bool) {
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	item, ok := dnsCache[key]
+	if !ok || time.Now().After(item.expiresAt) {
+		if ok {
+			delete(dnsCache, key)
+		}
+		return nil, false
+	}
+	return cloneWithID(item.resp, query), true
+}
 
-	transport := &http.Transport{
-		DisableKeepAlives:     true,
+func storeDNSCache(key string, resp []byte) {
+	if len(resp) < 12 {
+		return
+	}
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	if len(dnsCache) > 512 {
+		dnsCache = make(map[string]dnsCacheItem)
+	}
+	dnsCache[key] = dnsCacheItem{
+		resp:      append([]byte(nil), resp...),
+		expiresAt: time.Now().Add(45 * time.Second),
+	}
+}
+
+func cloneWithID(resp []byte, query []byte) []byte {
+	out := append([]byte(nil), resp...)
+	if len(out) >= 2 && len(query) >= 2 {
+		out[0], out[1] = query[0], query[1]
+	}
+	return out
+}
+
+func fetchDNSWithFallback(dnsPacket []byte, username, password string, socksPort int) ([]byte, error) {
+	// Bound concurrent upstream bursts to protect sing-box and node.
+	dnsUpstreamSem <- struct{}{}
+	defer func() { <-dnsUpstreamSem }()
+
+	var proxyErr error
+	if socksPort > 0 && socksPort <= 65535 {
+		socksAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort))
+		transport := getDoHTransport(socksAddr, username, password)
+		for _, ep := range []string{
+			"https://cloudflare-dns.com/dns-query",
+			"https://dns.google/dns-query",
+		} {
+			respData, err := dohQueryOnce(ep, dnsPacket, transport)
+			if err == nil {
+				return respData, nil
+			}
+			proxyErr = err
+		}
+	}
+
+	// Fast fallback: query public recursive resolvers directly over UDP 53.
+	// Provider's own sockets bypass the NE tunnel, so this works even if the bound node is dead.
+	if directResp, directErr := directDNSOverUDP(dnsPacket); directErr == nil {
+		return directResp, nil
+	}
+	if proxyErr != nil {
+		return nil, proxyErr
+	}
+	return nil, fmt.Errorf("DNS resolve failed")
+}
+
+func getDoHTransport(socksAddr, username, password string) *http.Transport {
+	key := socksAddr + "|" + username
+	dnsTransMu.Lock()
+	defer dnsTransMu.Unlock()
+	if t, ok := dnsTrans[key]; ok {
+		return t
+	}
+	t := &http.Transport{
+		DisableKeepAlives:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   4 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialViaSocks5(ctx, socksAddr, addr, username, password)
 		},
 	}
-	defer transport.CloseIdleConnections()
+	dnsTrans[key] = t
+	return t
+}
+
+func dohQueryOnce(endpoint string, dnsPacket []byte, transport *http.Transport) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
 
 	client := &http.Client{Transport: transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(dnsPacket))
@@ -85,15 +206,45 @@ func dohQueryOnce(endpoint string, dnsPacket []byte, username, password, socksAd
 	if len(body) < 12 {
 		return nil, fmt.Errorf("short doh response (%d bytes)", len(body))
 	}
-	// Guarantee transaction ID matches the original client query.
 	body[0] = dnsPacket[0]
 	body[1] = dnsPacket[1]
 	return body, nil
 }
 
+func directDNSOverUDP(query []byte) ([]byte, error) {
+	servers := []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"}
+	for _, srv := range servers {
+		conn, err := net.DialTimeout("udp", srv, 2*time.Second)
+		if err != nil {
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write(query); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		buf := make([]byte, 4096)
+		n, err := conn.Read(buf)
+		_ = conn.Close()
+		if err == nil && n >= 12 && buf[0] == query[0] && buf[1] == query[1] {
+			return append([]byte(nil), buf[:n]...), nil
+		}
+	}
+	return nil, fmt.Errorf("direct udp dns fallback failed")
+}
+
 // dialViaSocks5 establishes a TCP connection to targetAddr through a username/password SOCKS5 server.
 func dialViaSocks5(ctx context.Context, socksAddr, targetAddr, username, password string) (net.Conn, error) {
 	var d net.Dialer
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 && rem < 5*time.Second {
+			d.Timeout = rem
+		} else {
+			d.Timeout = 5 * time.Second
+		}
+	} else {
+		d.Timeout = 5 * time.Second
+	}
 	conn, err := d.DialContext(ctx, "tcp", socksAddr)
 	if err != nil {
 		return nil, fmt.Errorf("dial local socks failed: %w", err)
@@ -103,7 +254,11 @@ func dialViaSocks5(ctx context.Context, socksAddr, targetAddr, username, passwor
 		return nil, e
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	deadline := time.Now().Add(4 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
 
 	// Greeting: VER=5, NMETHODS=1, username/password auth (0x02)
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
@@ -198,6 +353,7 @@ func dialViaSocks5(ctx context.Context, socksAddr, targetAddr, username, passwor
 		return fail(err)
 	}
 
+	// Hand over to net/http (leave its own deadlines/context in charge).
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }

@@ -250,7 +250,7 @@ final class UDPFlowSession {
             // DNS queries must not be pushed into generic UDP relay (private gateway DNS like
             // 10.0.0.10 or link-local fe80::1 blackholes there). Use TCP DoH via the bound proxy.
             let label = (socksUsername != nil && useSingBox) ? "DNS(DoH)" : "DIRECT"
-            if shouldLog {
+            if Self.shouldLogDNSEntry(for: bundleId) {
                 AppRouteStore.shared.enqueueLog(
                     FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
                 )
@@ -287,6 +287,20 @@ final class UDPFlowSession {
         } else {
             sendDirectUDP(host: host, port: port, payload: data)
         }
+    }
+
+    private static let dnsLogLock = NSLock()
+    private static var lastDNSLogByBundle: [String: TimeInterval] = [:]
+
+    /// Throttles repetitive DNS(DoH) log rows per app so a burst of DNS retries doesn't crowd out TCP flows.
+    static func shouldLogDNSEntry(for bundleId: String) -> Bool {
+        let now = Date().timeIntervalSince1970
+        dnsLogLock.lock()
+        defer { dnsLogLock.unlock() }
+        let last = lastDNSLogByBundle[bundleId] ?? 0
+        guard now - last >= 5 else { return false }
+        lastDNSLogByBundle[bundleId] = now
+        return true
     }
 
     static func isPrivateOrLocalIP(_ host: String) -> Bool {
