@@ -3,6 +3,7 @@ package approutecore
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -12,18 +13,24 @@ import (
 	"time"
 )
 
-// ResolveDoH answers a raw DNS query packet (application/dns-message) via DNS-over-HTTPS,
-// dialing the DoH endpoint through the local sing-box SOCKS5 inbound over TCP (with RFC1929 auth).
-// Using TCP DoH avoids broken UDP forwarding, private-gateway DNS blackholes and ISP DNS spoofing.
-func ResolveDoH(dnsPacket []byte, username string, password string, socksPort int64) ([]byte, error) {
+// ResolveDoH answers a raw DNS query packet (base64-encoded application/dns-message) via
+// DNS-over-HTTPS, dialing the DoH endpoint through the local sing-box SOCKS5 inbound over TCP
+// (with RFC1929 auth). Uses string/base64 + int signature to match gomobile's most reliable
+// binding types (identical shape to ParseShadowrocketConf / ProbeProxyPort).
+// Returns a base64-encoded DNS response packet.
+func ResolveDoH(dnsPacketB64 string, username string, password string, socksPort int) (string, error) {
+	dnsPacket, err := base64.StdEncoding.DecodeString(dnsPacketB64)
+	if err != nil {
+		return "", fmt.Errorf("bad base64 dns packet: %w", err)
+	}
 	if len(dnsPacket) < 12 {
-		return nil, fmt.Errorf("invalid dns query packet (%d bytes)", len(dnsPacket))
+		return "", fmt.Errorf("invalid dns query packet (%d bytes)", len(dnsPacket))
 	}
 	if socksPort <= 0 || socksPort > 65535 {
-		return nil, fmt.Errorf("invalid socks port %d", socksPort)
+		return "", fmt.Errorf("invalid socks port %d", socksPort)
 	}
 
-	socksAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(socksPort)))
+	socksAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort))
 	endpoints := []string{
 		"https://cloudflare-dns.com/dns-query",
 		"https://dns.google/dns-query",
@@ -33,11 +40,11 @@ func ResolveDoH(dnsPacket []byte, username string, password string, socksPort in
 	for _, ep := range endpoints {
 		respData, err := dohQueryOnce(ep, dnsPacket, username, password, socksAddr)
 		if err == nil {
-			return respData, nil
+			return base64.StdEncoding.EncodeToString(respData), nil
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
 func dohQueryOnce(endpoint string, dnsPacket []byte, username, password, socksAddr string) ([]byte, error) {

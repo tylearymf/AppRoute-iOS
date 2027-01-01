@@ -62,6 +62,8 @@ jobs:
           gomobile init
           gomobile bind -v -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls" -ldflags="-s -w" -o AppRouteCore.xcframework .
           ls -lh AppRouteCore.xcframework
+          echo "=== Exported Approutecore C functions ==="
+          grep -E "FOUNDATION_EXPORT" AppRouteCore.xcframework/ios-arm64/AppRouteCore.framework/Headers/Approutecore.objc.h || true
 
       - name: Install XcodeGen
         run: brew install xcodegen

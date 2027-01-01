@@ -322,18 +322,19 @@ final class UDPFlowSession {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             var err: NSError?
-            let result = ApproutecoreResolveDoH(payload, username, self.sessionSecret, Int64(self.localSocksPort), &err)
+            let resultB64 = ApproutecoreResolveDoH(payload.base64EncodedString(), username, self.sessionSecret, Int(self.localSocksPort), &err)
+            let resultData = Data(base64Encoded: resultB64) ?? Data()
 
             self.lock.lock()
             let closed = self.isClosed
             self.lock.unlock()
             if closed { return }
 
-            if err == nil, !result.isEmpty {
+            if err == nil, resultData.count >= 12 {
                 self.touchActivity()
-                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: "DNS(DoH)", uploadBytes: 0, downloadBytes: Int64(result.count))
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: "DNS(DoH)", uploadBytes: 0, downloadBytes: Int64(resultData.count))
                 // Answer with the original requested server address as source so the app's socket accepts it.
-                self.writeDatagramToApp(result, host: host, port: port)
+                self.writeDatagramToApp(resultData, host: host, port: port)
             } else {
                 let now = Date().timeIntervalSince1970
                 self.lock.lock()
