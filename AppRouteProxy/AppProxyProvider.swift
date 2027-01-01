@@ -368,10 +368,6 @@ final class AppProxyProvider: NEAppProxyProvider {
             routeLabel = "DIRECT"
         }
 
-        AppRouteStore.shared.enqueueLog(
-            FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, status: "TCP")
-        )
-
         let flowKey = ObjectIdentifier(flow)
         let connection = NWConnection(to: targetEndpoint, using: params)
         lock.lock()
@@ -384,8 +380,18 @@ final class AppProxyProvider: NEAppProxyProvider {
             self?.lock.unlock()
         }
 
-        let failFlow: (Error?) -> Void = { err in
+        let stateLock = NSLock()
+        var loggedReady = false
+
+        let failFlow: (Error?, String?) -> Void = { [weak self] err, explicitReason in
             if lifecycle.forceFinish() {
+                stateLock.lock()
+                let wasReady = loggedReady
+                stateLock.unlock()
+                if let self, !wasReady {
+                    let reason = explicitReason ?? self.shortTCPError(err)
+                    self.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, statusPrefix: "未连通", reason: reason)
+                }
                 connection.stateUpdateHandler = nil
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
@@ -394,7 +400,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
 
         let timeoutWork = DispatchWorkItem {
-            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), "连接超时(15s)")
         }
         lifecycle.setConnectTimeout(timeoutWork)
         forwardQueue.asyncAfter(deadline: .now() + 15, execute: timeoutWork)
@@ -405,15 +411,26 @@ final class AppProxyProvider: NEAppProxyProvider {
                 lifecycle.cancelConnectTimeout()
                 flow.open(withLocalEndpoint: nil) { openErr in
                     if let openErr {
-                        failFlow(openErr)
+                        failFlow(openErr, "打开流失败: \((openErr as NSError).localizedDescription)")
                         return
                     }
-                    self?.pump(flow: flow, connection: connection, lifecycle: lifecycle, bundleId: bundleId, route: route, routeLabel: routeLabel)
+                    stateLock.lock()
+                    let alreadyLogged = loggedReady
+                    loggedReady = true
+                    stateLock.unlock()
+                    if !alreadyLogged {
+                        AppRouteStore.shared.enqueueLog(
+                            FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, status: "已连通")
+                        )
+                    }
+                    self?.pump(flow: flow, connection: connection, lifecycle: lifecycle, bundleId: bundleId, route: route, routeLabel: routeLabel) { reason in
+                        self?.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, statusPrefix: "异常断连", reason: reason)
+                    }
                 }
             case .waiting(let err):
-                failFlow(err)
+                failFlow(err, nil)
             case .failed(let err):
-                failFlow(err)
+                failFlow(err, nil)
             case .cancelled:
                 _ = lifecycle.forceFinish()
             default:
@@ -424,18 +441,60 @@ final class AppProxyProvider: NEAppProxyProvider {
         return true
     }
 
+    private var tcpFailureLogTimes: [String: TimeInterval] = [:]
+
+    private func recordTCPFailure(bundleId: String, destination: String, routedVia: String, statusPrefix: String, reason: String) {
+        let now = Date().timeIntervalSince1970
+        let key = "\(bundleId)|\(destination)"
+        lock.lock()
+        let last = tcpFailureLogTimes[key] ?? 0
+        guard now - last > 20 else {
+            lock.unlock()
+            return
+        }
+        tcpFailureLogTimes[key] = now
+        lock.unlock()
+
+        let cleanReason = reason.replacingOccurrences(of: "\n", with: " ")
+        let shortReason = cleanReason.count > 56 ? String(cleanReason.prefix(56)) + "…" : cleanReason
+        AppRouteStore.shared.enqueueLog(
+            FlowLogEntry(bundleId: bundleId, destination: destination, routedVia: routedVia, status: "\(statusPrefix): \(shortReason)")
+        )
+    }
+
+    private func shortTCPError(_ err: Error?) -> String {
+        guard let err else { return "连接已关闭" }
+        let ns = err as NSError
+        let desc = ns.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        if desc.isEmpty {
+            return "\(ns.domain)(\(ns.code))"
+        }
+        return "\(desc) [\(ns.code)]"
+    }
+
     private func pump(
         flow: NEAppProxyTCPFlow,
         connection: NWConnection,
         lifecycle: TCPConnectionLifecycle,
         bundleId: String,
         route: ResolvedRoute,
-        routeLabel: String
+        routeLabel: String,
+        onEarlyError: @escaping (String) -> Void
     ) {
         let routeID = route.node?.id ?? AppRouteConstants.directNodeId
+        let pumpLock = NSLock()
+        var downloadedBytes = 0
 
         func abortBoth(_ err: Error?) {
             if lifecycle.forceFinish() {
+                if let err {
+                    pumpLock.lock()
+                    let down = downloadedBytes
+                    pumpLock.unlock()
+                    if down < 2048 {
+                        onEarlyError("\(shortTCPError(err)) (下行\(down)B)")
+                    }
+                }
                 connection.stateUpdateHandler = nil
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
@@ -469,6 +528,9 @@ final class AppProxyProvider: NEAppProxyProvider {
         func readFromRemote() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
                 if let data, !data.isEmpty {
+                    pumpLock.lock()
+                    downloadedBytes += data.count
+                    pumpLock.unlock()
                     TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
                     flow.write(data) { writeErr in
                         if let writeErr {

@@ -1453,16 +1453,19 @@ struct ContentView: View {
                 Spacer(minLength: 6)
                 GlassPill(text: log.routedVia, color: logBadgeColor(log.routedVia))
             }
-            HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(log.destination)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
+                    .lineLimit(compact ? 1 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
                 if !compact {
+                    let isFailure = log.status.contains("未连通") || log.status.contains("异常断连") || log.status.contains("失败")
                     Text(log.status)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(.caption2.weight(isFailure ? .semibold : .medium))
+                        .foregroundStyle(isFailure ? GlassTheme.coral : .secondary)
+                        .multilineTextAlignment(.trailing)
                 }
                 Text(Self.timeFormatter.string(from: log.timestamp))
                     .font(.caption2.monospacedDigit())
