@@ -1836,7 +1836,18 @@ struct ContentView: View {
     }
 
     private func ensureDefaultRulesInitialized() {
-        guard !AppRouteStore.shared.hasCompiledRulesFile() else { return }
+        // Bump when builtin default_shadowrocket.conf changes so existing installs on the
+        // builtin profile automatically pick up fixes without touching custom rules.
+        let builtinRevisionKey = "approute.builtinRulesRevision"
+        let builtinRevision = 2
+        let hasCompiled = AppRouteStore.shared.hasCompiledRulesFile()
+        let currentCfg = AppRouteStore.shared.loadConfig()
+        let isBuiltinProfile = currentCfg.ruleSourceURL == nil &&
+            (currentCfg.ruleProfileName.isEmpty || currentCfg.ruleProfileName == "内置白名单 (sr_top500_whitelist)")
+        let needsBuiltinUpgrade = isBuiltinProfile &&
+            UserDefaults.standard.integer(forKey: builtinRevisionKey) < builtinRevision
+
+        guard !hasCompiled || needsBuiltinUpgrade else { return }
         DispatchQueue.global(qos: .utility).async {
             var err: NSError?
             let compiled = ApproutecoreParseShadowrocketConf("", false, &err)
@@ -1849,17 +1860,14 @@ struct ContentView: View {
             let reject = stats["rejectCount"] as? Int ?? 0
             let geoCN = stats["hasGeoIPCN"] as? Bool ?? true
             AppRouteStore.shared.saveCompiledRulesJSON(compiled)
+            UserDefaults.standard.set(builtinRevision, forKey: builtinRevisionKey)
             DispatchQueue.main.async {
                 config.ruleDirectCount = direct
                 config.ruleProxyCount = proxy
                 config.ruleRejectCount = reject
                 config.ruleHasGeoIPCN = geoCN
-                var latest = AppRouteStore.shared.loadConfig()
-                latest.ruleDirectCount = direct
-                latest.ruleProxyCount = proxy
-                latest.ruleRejectCount = reject
-                latest.ruleHasGeoIPCN = geoCN
-                AppRouteStore.shared.saveConfig(latest)
+                config.ruleUpdatedAt = Date()
+                persistAndNotify(changedBundleId: nil, quiet: true)
             }
         }
     }
