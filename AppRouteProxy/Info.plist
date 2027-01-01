@@ -26,6 +26,8 @@
     <string>$(APPROUTE_PROXY_BUNDLE_ID)</string>
     <key>AppRouteAppGroupId</key>
     <string>$(APPROUTE_APP_GROUP_ID)</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于转发本机局域网 DNS 与本地网络直连流量。</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key>

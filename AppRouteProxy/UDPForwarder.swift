@@ -25,6 +25,7 @@ final class UDPFlowSession {
     private var forwardedAnyNon443 = false
     private var lastActivityTime = ProcessInfo.processInfo.systemUptime
     private var idleTimer: DispatchSourceTimer?
+    private var lastDNSFailureLogAt: TimeInterval = 0
 
     private var effectiveRouteLabel: String {
         if socksUsername != nil {
@@ -244,6 +245,33 @@ final class UDPFlowSession {
         if shouldLog { loggedFirstPacket = true }
         lock.unlock()
 
+        if port == 53 {
+            // DNS queries must not be pushed into generic UDP relay (private gateway DNS like
+            // 10.0.0.10 or link-local fe80::1 blackholes there). Use TCP DoH via the bound proxy.
+            let label = (socksUsername != nil && useSingBox) ? "DNS(DoH)" : "DIRECT"
+            if shouldLog {
+                AppRouteStore.shared.enqueueLog(
+                    FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
+                )
+            }
+            if let socksUser = socksUsername, useSingBox {
+                sendDNSViaDoH(username: socksUser, host: host, port: port, payload: data)
+            } else {
+                sendDirectUDP(host: host, port: port, payload: data)
+            }
+            return
+        }
+
+        if Self.isPrivateOrLocalIP(host) {
+            if shouldLog {
+                AppRouteStore.shared.enqueueLog(
+                    FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: "DIRECT (本地)", status: "UDP")
+                )
+            }
+            sendDirectUDP(host: host, port: port, payload: data)
+            return
+        }
+
         let measuredRouteName = effectiveRouteLabel
         TrafficTracker.shared.add(bundleId: bundleId, routeID: effectiveRouteID, routeName: measuredRouteName, uploadBytes: Int64(data.count), downloadBytes: 0)
 
@@ -257,6 +285,55 @@ final class UDPFlowSession {
             sendViaSocks5UDP(username: socksUser, host: host, port: port, payload: data)
         } else {
             sendDirectUDP(host: host, port: port, payload: data)
+        }
+    }
+
+    private static func isPrivateOrLocalIP(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower.hasPrefix("10.") || lower.hasPrefix("192.168.") || lower.hasPrefix("169.254.") || lower.hasPrefix("127.") {
+            return true
+        }
+        if lower.hasPrefix("172.") {
+            let parts = lower.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower == "::1" || lower == "::" {
+            return true
+        }
+        return false
+    }
+
+    private func sendDNSViaDoH(username: String, host: String, port: UInt16, payload: Data) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var err: NSError?
+            let result = ApproutecoreResolveDoH(payload, username, self.sessionSecret, Int64(self.localSocksPort), &err)
+
+            self.lock.lock()
+            let closed = self.isClosed
+            self.lock.unlock()
+            if closed { return }
+
+            if err == nil, !result.isEmpty {
+                self.touchActivity()
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: "DNS(DoH)", uploadBytes: 0, downloadBytes: Int64(result.count))
+                // Answer with the original requested server address as source so the app's socket accepts it.
+                self.writeDatagramToApp(result, host: host, port: port)
+            } else {
+                let now = Date().timeIntervalSince1970
+                self.lock.lock()
+                let shouldLogFail = (now - self.lastDNSFailureLogAt) > 60
+                if shouldLogFail { self.lastDNSFailureLogAt = now }
+                self.lock.unlock()
+                if shouldLogFail {
+                    AppRouteStore.shared.enqueueLog(
+                        FlowLogEntry(bundleId: self.bundleId, destination: "DNS DoH失败回退直连(\(host))", routedVia: "DNS", status: "UDP")
+                    )
+                }
+                self.sendDirectUDP(host: host, port: port, payload: payload)
+            }
         }
     }
 
