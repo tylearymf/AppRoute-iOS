@@ -181,15 +181,14 @@ type trackedFlow struct {
 var _ stack.LinkEndpoint = (*memoryLinkEndpoint)(nil)
 
 type memoryLinkEndpoint struct {
-	mu          sync.RWMutex
-	mtu         uint32
-	linkAddr    tcpip.LinkAddress
-	dispatcher  stack.NetworkDispatcher
-	onClose     func()
-	closed      bool
-	outCh       chan []byte
-	stopCh      chan struct{}
-	closeOnce   sync.Once
+	mu         sync.RWMutex
+	mtu        uint32
+	linkAddr   tcpip.LinkAddress
+	dispatcher stack.NetworkDispatcher
+	onClose    func()
+	closed     bool
+	outCh      chan []byte
+	stopCh     chan struct{}
 }
 
 func newMemoryLinkEndpoint(mtu uint32) *memoryLinkEndpoint {
@@ -298,17 +297,21 @@ func (e *memoryLinkEndpoint) WritePackets(list stack.PacketBufferList) (int, tcp
 }
 
 func (e *memoryLinkEndpoint) Close() {
-	e.closeOnce.Do(func() {
-		e.mu.Lock()
-		e.closed = true
-		e.dispatcher = nil
-		cb := e.onClose
+	e.mu.Lock()
+	if e.closed {
 		e.mu.Unlock()
-		close(e.stopCh)
-		if cb != nil {
-			cb()
-		}
-	})
+		return
+	}
+	e.closed = true
+	e.dispatcher = nil
+	cb := e.onClose
+	e.onClose = nil
+	close(e.stopCh)
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
 }
 
 func (e *memoryLinkEndpoint) SetOnCloseAction(fn func()) {
@@ -701,13 +704,15 @@ func (e *tunEngine) stop() {
 	}
 	if ep != nil {
 		ep.Attach(nil)
-		ep.Close()
 	}
 	if st != nil {
 		st.Close()
 		for _, sEp := range st.CleanupEndpoints() {
 			sEp.Abort()
 		}
+	}
+	if ep != nil {
+		ep.Close()
 	}
 	_ = Stop()
 
