@@ -9,9 +9,20 @@ final class AppProxyProvider: NEAppProxyProvider {
     private let lock = NSLock()
     private var runtimeConfig: ExtensionRuntimeConfig = AppRouteStore.shared.loadRuntimeConfig()
     private var activeFlows: [String: NSHashTable<NEAppProxyFlow>] = [:]
-    private var activeTCPConnections: [ObjectIdentifier: Network.NWConnection] = [:]
+    private var activeTCPContexts: [ObjectIdentifier: ActiveTCPContext] = [:]
     private var activeUDPSessions: [ObjectIdentifier: UDPFlowSession] = [:]
+    private var cachedPrivacyContexts: [String: NWParameters.PrivacyContext] = [:]
     private let forwardQueue = DispatchQueue(label: "approute.proxy.forward", qos: .userInitiated, attributes: .concurrent)
+
+    // Strict concurrency & memory budgets for iOS NEAppProxyProvider's 15.0 MB Jetsam ceiling:
+    // - Cap simultaneous in-flight TCP/TLS handshakes at 4 so bursty apps (opening 25 sockets in 1ms)
+    //   don't spike 5+ MB of simultaneous X.509 certificate verification buffers.
+    // - Cap active open TCP tunnels at 10 (evicting idle HTTP keep-alive sockets first, then queuing bursts).
+    private let maxConcurrentHandshakes = 4
+    private let maxActiveTCPFlows = 10
+    private let maxPendingTCPQueue = 28
+    private var inFlightHandshakes = 0
+    private var pendingTCPQueue: [PendingTCPStart] = []
 
     private let localSocksPort: UInt16 = AppRouteConstants.defaultLocalSocksPort
     private let sessionSecret = UUID().uuidString
@@ -24,6 +35,57 @@ final class AppProxyProvider: NEAppProxyProvider {
     private var lastReloadReason: String = "boot"
     private var heartbeatTimer: DispatchSourceTimer?
     private var lastMemTrimAt: TimeInterval = 0
+    private var lastMemWarnLogAt: TimeInterval = 0
+
+    private struct PendingTCPStart {
+        let flow: NEAppProxyTCPFlow
+        let targetEndpoint: Network.NWEndpoint
+        let cleanHost: String
+        let destLabel: String
+        let bundleId: String
+        let route: ResolvedRoute
+        let enqueuedUptime: TimeInterval
+    }
+
+    private final class ActiveTCPContext {
+        let flow: NEAppProxyTCPFlow
+        let connection: Network.NWConnection
+        let lifecycle: TCPConnectionLifecycle
+        private let stateLock = NSLock()
+        private var lastActivityUptime: TimeInterval
+        private var evicted = false
+
+        init(flow: NEAppProxyTCPFlow, connection: Network.NWConnection, lifecycle: TCPConnectionLifecycle) {
+            self.flow = flow
+            self.connection = connection
+            self.lifecycle = lifecycle
+            self.lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        }
+
+        func touch() {
+            stateLock.lock()
+            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            stateLock.unlock()
+        }
+
+        var lastUptime: TimeInterval {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return lastActivityUptime
+        }
+
+        func markEvicted() {
+            stateLock.lock()
+            evicted = true
+            stateLock.unlock()
+        }
+
+        var wasEvicted: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return evicted
+        }
+    }
 
     private struct ResolvedRoute {
         let mode: RouteMode
@@ -45,12 +107,23 @@ final class AppProxyProvider: NEAppProxyProvider {
         private let lock = NSLock()
         private var appReadClosed = false
         private var remoteReadClosed = false
+        private var handshakeCompleted = false
         private var didFinish = false
         private var connectTimeout: DispatchWorkItem?
+        private let onHandshakeDone: () -> Void
         private let onRelease: () -> Void
 
-        init(onRelease: @escaping () -> Void) {
+        init(onHandshakeDone: @escaping () -> Void, onRelease: @escaping () -> Void) {
+            self.onHandshakeDone = onHandshakeDone
             self.onRelease = onRelease
+        }
+
+        func completeHandshakeIfNeeded() {
+            lock.lock()
+            let first = !handshakeCompleted
+            handshakeCompleted = true
+            lock.unlock()
+            if first { onHandshakeDone() }
         }
 
         func setConnectTimeout(_ work: DispatchWorkItem) {
@@ -96,10 +169,13 @@ final class AppProxyProvider: NEAppProxyProvider {
             lock.lock()
             let first = !didFinish
             didFinish = true
+            let needHandshakeRelease = !handshakeCompleted
+            handshakeCompleted = true
             let work = connectTimeout
             connectTimeout = nil
             lock.unlock()
             work?.cancel()
+            if needHandshakeRelease { onHandshakeDone() }
             if first { onRelease() }
             return first
         }
@@ -363,9 +439,25 @@ final class AppProxyProvider: NEAppProxyProvider {
             guard let (targetEndpoint, cleanHost, _, destLabel) = extractEndpoint(from: tcpFlow) else {
                 return false
             }
+            if UDPFlowSession.isUnspecifiedIP(cleanHost) {
+                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(EADDRNOTAVAIL))
+                tcpFlow.closeReadWithError(err)
+                tcpFlow.closeWriteWithError(err)
+                return true
+            }
             trackFlow(tcpFlow, bundleId: bundleId)
             forwardQueue.async { [weak self] in
-                self?.startTCPFlow(tcpFlow, targetEndpoint: targetEndpoint, cleanHost: cleanHost, destLabel: destLabel, bundleId: bundleId, route: resolved)
+                self?.scheduleOrStartTCPFlow(
+                    PendingTCPStart(
+                        flow: tcpFlow,
+                        targetEndpoint: targetEndpoint,
+                        cleanHost: cleanHost,
+                        destLabel: destLabel,
+                        bundleId: bundleId,
+                        route: resolved,
+                        enqueuedUptime: ProcessInfo.processInfo.systemUptime
+                    )
+                )
             }
             return true
         } else if let udpFlow = flow as? NEAppProxyUDPFlow {
@@ -424,6 +516,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         if !fresh.isEnabled {
             lastCoreSignature = ""
             lastReloadReason = "standby_disabled(\(trigger))"
+            cachedPrivacyContexts.removeAll()
             lock.unlock()
             UDPFlowSession.resetUDPCircuitBreaker()
             if runningBefore {
@@ -456,6 +549,7 @@ final class AppProxyProvider: NEAppProxyProvider {
             lastCoreSignature = coreSig
             coreStartCount += 1
             lastReloadReason = restartReason
+            cachedPrivacyContexts.removeAll()
         }
         lock.unlock()
 
@@ -537,9 +631,11 @@ final class AppProxyProvider: NEAppProxyProvider {
         stopHeartbeatMonitor()
         recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
         let timer = DispatchSource.makeTimerSource(queue: forwardQueue)
-        timer.schedule(deadline: .now() + 10, repeating: 10)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
-            self?.checkMemoryAndWriteHeartbeat()
+            autoreleasepool {
+                self?.checkMemoryAndWriteHeartbeat()
+            }
         }
         lock.lock()
         heartbeatTimer = timer
@@ -556,27 +652,44 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     private func checkMemoryAndWriteHeartbeat() {
+        // Sweep idle keep-alive sockets so inactive connections don't hold ~350KB each against the 15MB ceiling.
+        let availNow = AppRouteAvailableMemoryBytes()
+        let idleThreshold: TimeInterval = (availNow > 0 && availNow < 4_500_000) ? 4.0 : 18.0
+        _ = evictIdleTCPFlows(olderThan: idleThreshold, maxToEvict: 6)
+
         let beforeFoot = AppRoutePhysFootprintBytes()
         let beforeAvail = AppRouteAvailableMemoryBytes()
         let now = Date().timeIntervalSince1970
         var shouldTrim = false
+        var shouldLogWarn = false
         lock.lock()
         if beforeFoot > peakFootprintBytes { peakFootprintBytes = beforeFoot }
-        if ((beforeAvail > 0 && beforeAvail < 10 * 1024 * 1024) || beforeFoot > 36 * 1024 * 1024) && (now - lastMemTrimAt > 15) {
+        // iOS NEAppProxyProvider total Jetsam ceiling is 15.0 MB; silently trim below 4.2 MB headroom,
+        // and only emit a WARN log when remaining headroom drops below 2.4 MB.
+        if ((beforeAvail > 0 && beforeAvail < 4_400_000) || beforeFoot > 11_500_000) && (now - lastMemTrimAt > 8) {
             lastMemTrimAt = now
             shouldTrim = true
+            if beforeAvail > 0 && beforeAvail < 2_500_000 && (now - lastMemWarnLogAt > 30) {
+                lastMemWarnLogAt = now
+                shouldLogWarn = true
+            }
         }
         lock.unlock()
 
         if shouldTrim {
+            if beforeAvail > 0 && beforeAvail < 2_800_000 {
+                _ = evictIdleTCPFlows(olderThan: 1.5, maxToEvict: 4)
+            }
             ApproutecoreTrimMemory()
-            let afterFoot = AppRoutePhysFootprintBytes()
-            let afterAvail = AppRouteAvailableMemoryBytes()
-            AppRouteStore.shared.appendDiagnosticEvent(
-                level: "WARN",
-                category: "MEMORY",
-                message: "扩展内存接近上限，已主动触发 TrimMemory: 驻留 \(AppRouteConstants.formatMegabytes(beforeFoot))->\(AppRouteConstants.formatMegabytes(afterFoot)), 剩余预算 \(AppRouteConstants.formatMegabytes(beforeAvail))->\(AppRouteConstants.formatMegabytes(afterAvail))"
-            )
+            if shouldLogWarn {
+                let afterFoot = AppRoutePhysFootprintBytes()
+                let afterAvail = AppRouteAvailableMemoryBytes()
+                AppRouteStore.shared.appendDiagnosticEvent(
+                    level: "WARN",
+                    category: "MEMORY",
+                    message: "扩展内存接近 15MB 上限，已回收空闲连接与缓存: 驻留 \(AppRouteConstants.formatMegabytes(beforeFoot))->\(AppRouteConstants.formatMegabytes(afterFoot)), 剩余预算 \(AppRouteConstants.formatMegabytes(beforeAvail))->\(AppRouteConstants.formatMegabytes(afterAvail))"
+                )
+            }
         }
         recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
     }
@@ -599,7 +712,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                 footprintBytes: foot,
                 peakFootprintBytes: peakFootprintBytes,
                 availableBytes: avail,
-                activeTCPCount: activeTCPConnections.count,
+                activeTCPCount: activeTCPContexts.count,
                 activeUDPCount: activeUDPSessions.count,
                 coreStartCount: coreStartCount,
                 lastReloadReason: lastReloadReason
@@ -628,6 +741,147 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
     }
 
+    // MARK: - TCP Concurrency Gate, Idle Keep-Alive Eviction & Shared PrivacyContext
+
+    private func sharedPrivacyContext(for socksUser: String, socksPort: Network.NWEndpoint.Port) -> NWParameters.PrivacyContext {
+        lock.lock()
+        if let existing = cachedPrivacyContexts[socksUser] {
+            lock.unlock()
+            return existing
+        }
+        let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
+        var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
+        proxyConfig.applyCredential(username: socksUser, password: sessionSecret)
+        let privacy = NWParameters.PrivacyContext(description: "AppRoute-\(socksUser)")
+        privacy.proxyConfigurations = [proxyConfig]
+        cachedPrivacyContexts[socksUser] = privacy
+        lock.unlock()
+        return privacy
+    }
+
+    @discardableResult
+    private func evictIdleTCPFlows(olderThan minIdleSeconds: TimeInterval, maxToEvict: Int) -> Int {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let candidates = activeTCPContexts.values
+            .filter { now - $0.lastUptime >= minIdleSeconds }
+            .sorted { $0.lastUptime < $1.lastUptime }
+            .prefix(maxToEvict)
+        lock.unlock()
+
+        var evictedCount = 0
+        for ctx in candidates {
+            ctx.markEvicted()
+            if ctx.lifecycle.forceFinish() {
+                evictedCount += 1
+                ctx.connection.stateUpdateHandler = nil
+                ctx.flow.closeReadWithError(nil)
+                ctx.flow.closeWriteWithError(nil)
+                ctx.connection.cancel()
+            }
+        }
+        return evictedCount
+    }
+
+    private func scheduleOrStartTCPFlow(_ item: PendingTCPStart) {
+        let avail = AppRouteAvailableMemoryBytes()
+        if avail > 0 && avail < 3_600_000 {
+            _ = evictIdleTCPFlows(olderThan: 1.5, maxToEvict: 4)
+            ApproutecoreTrimMemory()
+        }
+
+        lock.lock()
+        let needSlotEvict = activeTCPContexts.count >= maxActiveTCPFlows
+        lock.unlock()
+        if needSlotEvict {
+            _ = evictIdleTCPFlows(olderThan: 1.5, maxToEvict: 3)
+        }
+
+        let latestAvail = AppRouteAvailableMemoryBytes()
+        lock.lock()
+        // Hard emergency floor: if free headroom is < 1.8 MB and active sockets are still full,
+        // shed new burst connections gracefully rather than letting Jetsam kill the entire tunnel.
+        if latestAvail > 0 && latestAvail < 1_850_000 && activeTCPContexts.count >= 6 {
+            lock.unlock()
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+            item.flow.closeReadWithError(err)
+            item.flow.closeWriteWithError(err)
+            return
+        }
+
+        if inFlightHandshakes < maxConcurrentHandshakes && activeTCPContexts.count < maxActiveTCPFlows {
+            inFlightHandshakes += 1
+            lock.unlock()
+            startTCPFlow(
+                item.flow,
+                targetEndpoint: item.targetEndpoint,
+                cleanHost: item.cleanHost,
+                destLabel: item.destLabel,
+                bundleId: item.bundleId,
+                route: item.route,
+                reservedHandshakeSlot: true
+            )
+            return
+        }
+
+        if pendingTCPQueue.count >= maxPendingTCPQueue {
+            let dropped = pendingTCPQueue.removeFirst()
+            pendingTCPQueue.append(item)
+            lock.unlock()
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+            dropped.flow.closeReadWithError(err)
+            dropped.flow.closeWriteWithError(err)
+            return
+        }
+        pendingTCPQueue.append(item)
+        lock.unlock()
+    }
+
+    private func onHandshakeSlotReleased() {
+        lock.lock()
+        if inFlightHandshakes > 0 {
+            inFlightHandshakes -= 1
+        }
+        lock.unlock()
+        drainPendingTCPQueue()
+    }
+
+    private func drainPendingTCPQueue() {
+        while true {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            while let first = pendingTCPQueue.first, now - first.enqueuedUptime > 10.0 {
+                let expired = pendingTCPQueue.removeFirst()
+                lock.unlock()
+                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                expired.flow.closeReadWithError(err)
+                expired.flow.closeWriteWithError(err)
+                lock.lock()
+            }
+            guard !pendingTCPQueue.isEmpty,
+                  inFlightHandshakes < maxConcurrentHandshakes,
+                  activeTCPContexts.count < maxActiveTCPFlows else {
+                lock.unlock()
+                return
+            }
+            let next = pendingTCPQueue.removeFirst()
+            inFlightHandshakes += 1
+            lock.unlock()
+
+            forwardQueue.async { [weak self] in
+                self?.startTCPFlow(
+                    next.flow,
+                    targetEndpoint: next.targetEndpoint,
+                    cleanHost: next.cleanHost,
+                    destLabel: next.destLabel,
+                    bundleId: next.bundleId,
+                    route: next.route,
+                    reservedHandshakeSlot: true
+                )
+            }
+        }
+    }
+
     // MARK: - TCP Forwarding
 
     private func startTCPFlow(
@@ -636,8 +890,15 @@ final class AppProxyProvider: NEAppProxyProvider {
         cleanHost: String,
         destLabel: String,
         bundleId: String,
-        route: ResolvedRoute
+        route: ResolvedRoute,
+        reservedHandshakeSlot: Bool
     ) {
+        let releaseReservedSlotIfEarlyExit: () -> Void = { [weak self] in
+            if reservedHandshakeSlot {
+                self?.onHandshakeSlotReleased()
+            }
+        }
+
         let params = NWParameters.tcp
         let routeLabel: String
         let trafficRouteID: String
@@ -654,6 +915,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         } else if route.mode == .rule {
             let decision = ApproutecoreDecideRoute(cleanHost)
             if decision == "reject" {
+                releaseReservedSlotIfEarlyExit()
                 let rejectErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
                 flow.closeReadWithError(rejectErr)
                 flow.closeWriteWithError(rejectErr)
@@ -682,6 +944,7 @@ final class AppProxyProvider: NEAppProxyProvider {
             // Happy Eyeballs and WebRTC ICE fall back to IPv4 in <1ms instead of fake-connecting
             // and dying with 0 bytes downloaded.
             if UDPFlowSession.isIPv6Literal(cleanHost) && !UDPFlowSession.isIPv6Literal(node.host) {
+                releaseReservedSlotIfEarlyExit()
                 let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ENETUNREACH))
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
@@ -689,24 +952,31 @@ final class AppProxyProvider: NEAppProxyProvider {
             }
 
             if ApproutecoreIsRunning(), let socksPort = Network.NWEndpoint.Port(rawValue: localSocksPort) {
-                let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
-                var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
-                proxyConfig.applyCredential(username: socksUser, password: sessionSecret)
-
-                let privacy = NWParameters.PrivacyContext(description: "AppRoute-\(bundleId)")
-                privacy.proxyConfigurations = [proxyConfig]
-                params.setPrivacyContext(privacy)
+                // Reuse one shared PrivacyContext per SOCKS user instead of allocating a new native
+                // nw_context per TCP socket inside the 15 MB extension budget.
+                params.setPrivacyContext(sharedPrivacyContext(for: socksUser, socksPort: socksPort))
             } else if let directPort = Network.NWEndpoint.Port(rawValue: node.port),
                       (node.protocolType.uppercased() == "SOCKS5" || node.protocolType.uppercased() == "HTTP") {
-                let proxyEndpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(node.host), port: directPort)
-                var proxyConfig = node.protocolType.uppercased() == "HTTP"
-                    ? ProxyConfiguration(httpCONNECTProxy: proxyEndpoint)
-                    : ProxyConfiguration(socksv5Proxy: proxyEndpoint)
-                if !node.username.isEmpty {
-                    proxyConfig.applyCredential(username: node.username, password: node.password)
-                }
-                let privacy = NWParameters.PrivacyContext(description: "AppRoute-Fallback-\(bundleId)")
-                privacy.proxyConfigurations = [proxyConfig]
+                let fallbackKey = "fallback:\(node.id)"
+                let privacy: NWParameters.PrivacyContext = {
+                    lock.lock()
+                    if let cached = cachedPrivacyContexts[fallbackKey] {
+                        lock.unlock()
+                        return cached
+                    }
+                    let proxyEndpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(node.host), port: directPort)
+                    var proxyConfig = node.protocolType.uppercased() == "HTTP"
+                        ? ProxyConfiguration(httpCONNECTProxy: proxyEndpoint)
+                        : ProxyConfiguration(socksv5Proxy: proxyEndpoint)
+                    if !node.username.isEmpty {
+                        proxyConfig.applyCredential(username: node.username, password: node.password)
+                    }
+                    let ctx = NWParameters.PrivacyContext(description: "AppRoute-\(fallbackKey)")
+                    ctx.proxyConfigurations = [proxyConfig]
+                    cachedPrivacyContexts[fallbackKey] = ctx
+                    lock.unlock()
+                    return ctx
+                }()
                 params.setPrivacyContext(privacy)
                 finalRouteLabel = route.mode == .rule ? "\(node.name) [降级全局]" : node.name
             } else {
@@ -718,15 +988,26 @@ final class AppProxyProvider: NEAppProxyProvider {
 
         let flowKey = ObjectIdentifier(flow)
         let connection = Network.NWConnection(to: targetEndpoint, using: params)
-        lock.lock()
-        activeTCPConnections[flowKey] = connection
-        lock.unlock()
 
-        let lifecycle = TCPConnectionLifecycle { [weak self] in
-            self?.lock.lock()
-            self?.activeTCPConnections.removeValue(forKey: flowKey)
-            self?.lock.unlock()
-        }
+        let lifecycle = TCPConnectionLifecycle(
+            onHandshakeDone: { [weak self] in
+                if reservedHandshakeSlot {
+                    self?.onHandshakeSlotReleased()
+                }
+            },
+            onRelease: { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.activeTCPContexts.removeValue(forKey: flowKey)
+                self.lock.unlock()
+                self.drainPendingTCPQueue()
+            }
+        )
+        let tcpContext = ActiveTCPContext(flow: flow, connection: connection, lifecycle: lifecycle)
+
+        lock.lock()
+        activeTCPContexts[flowKey] = tcpContext
+        lock.unlock()
 
         let stateLock = NSLock()
         var loggedReady = false
@@ -736,7 +1017,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                 stateLock.lock()
                 let wasReady = loggedReady
                 stateLock.unlock()
-                if let self, !wasReady, !suppressLog {
+                if let self, !wasReady, !suppressLog, !tcpContext.wasEvicted {
                     let reason = explicitReason ?? self.shortTCPError(err)
                     self.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel, statusPrefix: "未连通", reason: reason)
                 }
@@ -748,19 +1029,19 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
 
         let timeoutWork = DispatchWorkItem {
-            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), "连接超时(15s)", false)
+            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), "连接超时(12s)", false)
         }
         lifecycle.setConnectTimeout(timeoutWork)
-        forwardQueue.asyncAfter(deadline: .now() + 15, execute: timeoutWork)
+        forwardQueue.asyncAfter(deadline: .now() + 12, execute: timeoutWork)
 
         connection.stateUpdateHandler = { [weak self] (state: Network.NWConnection.State) in
             switch state {
             case .ready:
                 lifecycle.cancelConnectTimeout()
+                lifecycle.completeHandshakeIfNeeded()
+                tcpContext.touch()
                 flow.open(withLocalEndpoint: nil) { openErr in
                     if let openErr {
-                        // Silently reclaim speculative/Happy-Eyeballs sockets cancelled by the app itself
-                        // so they don't spam failure logs or consume the throttle slot for real errors.
                         if Self.isPeerClosedFlowError(openErr) {
                             failFlow(openErr, nil, true)
                         } else {
@@ -772,7 +1053,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                     let alreadyLogged = loggedReady
                     loggedReady = true
                     stateLock.unlock()
-                    if !alreadyLogged {
+                    if !alreadyLogged, self?.shouldLogTCPReady(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel) == true {
                         AppRouteStore.shared.enqueueLog(
                             FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel, status: "已连通")
                         )
@@ -780,6 +1061,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                     self?.pump(
                         flow: flow,
                         connection: connection,
+                        tcpContext: tcpContext,
                         lifecycle: lifecycle,
                         bundleId: bundleId,
                         routeID: finalTrafficRouteID,
@@ -810,6 +1092,22 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     private var tcpFailureLogTimes: [String: TimeInterval] = [:]
+    private var tcpReadyLogTimes: [String: TimeInterval] = [:]
+
+    private func shouldLogTCPReady(bundleId: String, destination: String, routedVia: String) -> Bool {
+        let now = Date().timeIntervalSince1970
+        let key = "\(bundleId)|\(destination)|\(routedVia)"
+        lock.lock()
+        defer { lock.unlock() }
+        if tcpReadyLogTimes.count > 128 {
+            tcpReadyLogTimes.removeAll(keepingCapacity: true)
+        }
+        if let last = tcpReadyLogTimes[key], now - last < 3.0 {
+            return false
+        }
+        tcpReadyLogTimes[key] = now
+        return true
+    }
 
     private func recordTCPFailure(bundleId: String, destination: String, routedVia: String, statusPrefix: String, reason: String) {
         let now = Date().timeIntervalSince1970
@@ -848,6 +1146,7 @@ final class AppProxyProvider: NEAppProxyProvider {
     private func pump(
         flow: NEAppProxyTCPFlow,
         connection: Network.NWConnection,
+        tcpContext: ActiveTCPContext,
         lifecycle: TCPConnectionLifecycle,
         bundleId: String,
         routeID: String,
@@ -855,15 +1154,19 @@ final class AppProxyProvider: NEAppProxyProvider {
         onEarlyError: @escaping (String) -> Void
     ) {
         let pumpLock = NSLock()
+        var uploadedBytes = 0
         var downloadedBytes = 0
+        var appInitiatedClose = false
 
         func abortBoth(_ err: Error?) {
             if lifecycle.forceFinish() {
-                if let err {
+                if let err, !tcpContext.wasEvicted, !Self.isPeerClosedFlowError(err) {
                     pumpLock.lock()
+                    let up = uploadedBytes
                     let down = downloadedBytes
+                    let appClosed = appInitiatedClose
                     pumpLock.unlock()
-                    if down < 2048 {
+                    if !appClosed && up > 0 && down < 2048 {
                         onEarlyError("\(shortTCPError(err)) (下行\(down)B)")
                     }
                 }
@@ -876,66 +1179,86 @@ final class AppProxyProvider: NEAppProxyProvider {
 
         func readFromApp() {
             flow.readData { data, err in
-                if let data, !data.isEmpty {
-                    TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: Int64(data.count), downloadBytes: 0)
-                    connection.send(content: data, completion: .contentProcessed { sendErr in
-                        if sendErr == nil {
-                            readFromApp()
-                        } else {
-                            abortBoth(sendErr)
+                autoreleasepool {
+                    if let data, !data.isEmpty {
+                        tcpContext.touch()
+                        pumpLock.lock()
+                        uploadedBytes += data.count
+                        pumpLock.unlock()
+                        TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: Int64(data.count), downloadBytes: 0)
+                        connection.send(content: data, completion: .contentProcessed { sendErr in
+                            if sendErr == nil {
+                                readFromApp()
+                            } else {
+                                abortBoth(sendErr)
+                            }
+                        })
+                    } else if let err {
+                        pumpLock.lock()
+                        appInitiatedClose = true
+                        pumpLock.unlock()
+                        abortBoth(err)
+                    } else {
+                        pumpLock.lock()
+                        appInitiatedClose = true
+                        pumpLock.unlock()
+                        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+                        flow.closeReadWithError(nil)
+                        if lifecycle.markAppReadClosed() {
+                            connection.cancel()
                         }
-                    })
-                } else if let err {
-                    abortBoth(err)
-                } else {
-                    connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
-                    flow.closeReadWithError(nil)
-                    if lifecycle.markAppReadClosed() {
-                        connection.cancel()
                     }
                 }
             }
         }
 
         func reportEmptyRemoteClose() {
+            guard !tcpContext.wasEvicted else { return }
             pumpLock.lock()
+            let up = uploadedBytes
             let down = downloadedBytes
+            let appClosed = appInitiatedClose
             pumpLock.unlock()
-            if down < 64 {
-                onEarlyError("远端建连后未返回数据即关闭 (下行\(down)B)")
+            // Only flag an early 0-byte remote drop if the app actually sent a request (up > 0)
+            // and did NOT close its own speculative/preconnect socket first.
+            if !appClosed && up > 0 && down == 0 {
+                onEarlyError("远端建连后未返回数据即关闭 (上行\(up)B/下行0B)")
             }
         }
 
         func readFromRemote() {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { data, _, isComplete, err in
-                if let data, !data.isEmpty {
-                    pumpLock.lock()
-                    downloadedBytes += data.count
-                    pumpLock.unlock()
-                    TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
-                    flow.write(data) { writeErr in
-                        if let writeErr {
-                            abortBoth(writeErr)
-                        } else if isComplete {
-                            flow.closeWriteWithError(nil)
-                            reportEmptyRemoteClose()
-                            if lifecycle.markRemoteReadClosed() {
-                                connection.cancel()
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, isComplete, err in
+                autoreleasepool {
+                    if let data, !data.isEmpty {
+                        tcpContext.touch()
+                        pumpLock.lock()
+                        downloadedBytes += data.count
+                        pumpLock.unlock()
+                        TrafficTracker.shared.add(bundleId: bundleId, routeID: routeID, routeName: routeLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
+                        flow.write(data) { writeErr in
+                            if let writeErr {
+                                abortBoth(writeErr)
+                            } else if isComplete {
+                                flow.closeWriteWithError(nil)
+                                reportEmptyRemoteClose()
+                                if lifecycle.markRemoteReadClosed() {
+                                    connection.cancel()
+                                }
+                            } else {
+                                readFromRemote()
                             }
-                        } else {
-                            readFromRemote()
                         }
+                    } else if let err {
+                        abortBoth(err)
+                    } else if isComplete {
+                        flow.closeWriteWithError(nil)
+                        reportEmptyRemoteClose()
+                        if lifecycle.markRemoteReadClosed() {
+                            connection.cancel()
+                        }
+                    } else {
+                        readFromRemote()
                     }
-                } else if let err {
-                    abortBoth(err)
-                } else if isComplete {
-                    flow.closeWriteWithError(nil)
-                    reportEmptyRemoteClose()
-                    if lifecycle.markRemoteReadClosed() {
-                        connection.cancel()
-                    }
-                } else {
-                    readFromRemote()
                 }
             }
         }
@@ -1030,12 +1353,21 @@ final class AppProxyProvider: NEAppProxyProvider {
         lock.lock()
         let flows = activeFlows[key]?.allObjects ?? []
         activeFlows[key] = nil
-        let tcpConns = flows.compactMap { activeTCPConnections.removeValue(forKey: ObjectIdentifier($0)) }
+        let queuedRemoved = pendingTCPQueue.filter { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }
+        pendingTCPQueue.removeAll { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }
+        let tcpContexts = flows.compactMap { activeTCPContexts.removeValue(forKey: ObjectIdentifier($0)) }
         let udpToClose = flows.compactMap { activeUDPSessions.removeValue(forKey: ObjectIdentifier($0)) }
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
-        for conn in tcpConns {
-            conn.cancel()
+        for item in queuedRemoved {
+            item.flow.closeReadWithError(err)
+            item.flow.closeWriteWithError(err)
+        }
+        for ctx in tcpContexts {
+            ctx.markEvicted()
+            _ = ctx.lifecycle.forceFinish()
+            ctx.connection.stateUpdateHandler = nil
+            ctx.connection.cancel()
         }
         for session in udpToClose {
             session.close(with: err)
@@ -1052,14 +1384,23 @@ final class AppProxyProvider: NEAppProxyProvider {
         lock.lock()
         let all = activeFlows.values.flatMap { $0.allObjects }
         activeFlows.removeAll()
-        let allTCP = Array(activeTCPConnections.values)
-        activeTCPConnections.removeAll()
+        let allQueued = pendingTCPQueue
+        pendingTCPQueue.removeAll()
+        let allTCP = Array(activeTCPContexts.values)
+        activeTCPContexts.removeAll()
         let allUDP = Array(activeUDPSessions.values)
         activeUDPSessions.removeAll()
         lock.unlock()
         let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
-        for conn in allTCP {
-            conn.cancel()
+        for item in allQueued {
+            item.flow.closeReadWithError(err)
+            item.flow.closeWriteWithError(err)
+        }
+        for ctx in allTCP {
+            ctx.markEvicted()
+            _ = ctx.lifecycle.forceFinish()
+            ctx.connection.stateUpdateHandler = nil
+            ctx.connection.cancel()
         }
         for session in allUDP {
             session.close(with: err)

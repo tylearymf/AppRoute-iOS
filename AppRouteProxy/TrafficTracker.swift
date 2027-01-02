@@ -12,9 +12,11 @@ final class TrafficTracker {
 
     private init() {
         let timer = DispatchSource.makeTimerSource(queue: flushQueue)
-        timer.schedule(deadline: .now() + 3, repeating: 3)
+        timer.schedule(deadline: .now() + 6, repeating: 6)
         timer.setEventHandler { [weak self] in
-            self?.flushLocked()
+            autoreleasepool {
+                self?.flushLocked()
+            }
         }
         self.timer = timer
         timer.resume()

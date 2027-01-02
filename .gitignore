@@ -32,3 +32,6 @@ xcuserdata/
 # Go / gomobile generated frameworks
 Core/AppRouteCore.xcframework/
 Core/go.sum
+
+# Exported device diagnostic logs
+AppRoute-Logs-*.txt

@@ -278,6 +278,13 @@ final class UDPFlowSession {
         for (data, rawHost, port) in pairs {
             let cleanHost = Self.stripZoneID(rawHost)
 
+            // Drop invalid unspecified destination addresses (e.g. Chrome probing 0.0.0.0:443 or [::]:443)
+            // before opening useless direct sockets or polluting flow logs.
+            if Self.isUnspecifiedIP(cleanHost) {
+                sawBlocked = true
+                continue
+            }
+
             if port == 53 {
                 sawForwarded = true
                 handleDNSDatagram(rawHost: rawHost, port: port, data: data)
@@ -521,6 +528,24 @@ final class UDPFlowSession {
         guard host.contains(":") else { return false }
         var v6 = in6_addr()
         return inet_pton(AF_INET6, host, &v6) == 1
+    }
+
+    static func isUnspecifiedIP(_ raw: String) -> Bool {
+        let host = stripZoneID(raw)
+        if host.isEmpty || host == "0.0.0.0" || host == "::" || host == "0:0:0:0:0:0:0:0" {
+            return true
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let b = withUnsafeBytes(of: &v4) { Array($0) }
+            return b[0] == 0
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let b = withUnsafeBytes(of: &v6) { Array($0) }
+            return b.allSatisfy { $0 == 0 }
+        }
+        return false
     }
 
     static func isPrivateOrLocalIP(_ raw: String) -> Bool {

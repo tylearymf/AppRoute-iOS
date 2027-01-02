@@ -46,10 +46,12 @@ func startWithConfigBytes(configBytes []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Enforce memory ceiling well below iOS 50MB NetworkExtension Jetsam limit,
-	// leaving headroom for Swift, Network.framework, and uTLS native allocations.
-	debug.SetMemoryLimit(22 * 1024 * 1024)
-	debug.SetGCPercent(15)
+	// iOS NEAppProxyProvider (com.apple.networkextension.app-proxy) enforces a strict 15.0 MB
+	// process phys_footprint Jetsam limit (verified on-device: 7.7 MB resident + 7.3 MB headroom).
+	// Keep Go's soft heap/runtime ceiling at 7 MB with aggressive GC so total resident footprint
+	// (Go + Swift + Network.framework) stays safely below 12 MB under burst traffic.
+	debug.SetMemoryLimit(7 * 1024 * 1024)
+	debug.SetGCPercent(10)
 
 	stopLocked()
 

@@ -48,7 +48,7 @@ var (
 	dnsTransMu sync.Mutex
 	dnsTrans   = make(map[string]*http.Transport)
 
-	dnsUpstreamSem = make(chan struct{}, 16)
+	dnsUpstreamSem = make(chan struct{}, 8)
 
 	ipDomainMu    sync.Mutex
 	ipDomainCache = make(map[netip.Addr]ipDomainItem)
@@ -216,7 +216,7 @@ func storeDNSCache(key string, resp []byte, ttl time.Duration) {
 	}
 	dnsCacheMu.Lock()
 	defer dnsCacheMu.Unlock()
-	if len(dnsCache) > 512 {
+	if len(dnsCache) > 192 {
 		dnsCache = make(map[string]dnsCacheItem)
 	}
 	dnsCache[key] = dnsCacheItem{
@@ -391,7 +391,7 @@ func recordDNSAnswerIPs(qname string, resp []byte) {
 	exp := time.Now().Add(5 * time.Minute)
 	ipDomainMu.Lock()
 	defer ipDomainMu.Unlock()
-	if len(ipDomainCache) > 512 {
+	if len(ipDomainCache) > 192 {
 		ipDomainCache = make(map[netip.Addr]ipDomainItem)
 	}
 	for _, ip := range ips {

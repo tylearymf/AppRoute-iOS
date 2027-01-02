@@ -122,8 +122,8 @@ public enum AppRouteConstants {
     public static let directNodeId = "DIRECT"
     public static let singBoxSecretPlaceholder = "__APPROUTE_SESSION_SECRET__"
     public static let defaultLocalSocksPort: UInt16 = 10808
-    public static let maxFlowLogCount = 250
-    public static let maxDiagnosticEventCount = 400
+    public static let maxFlowLogCount = 160
+    public static let maxDiagnosticEventCount = 200
 
     public static var currentProcessSource: String {
         Bundle.main.bundleURL.pathExtension == "appex" ? "EXT" : "APP"
@@ -1102,12 +1102,15 @@ public final class AppRouteStore {
     private var pendingFlushWork: DispatchWorkItem?
     private var lastWriteErrorMessage: String?
     private let encoder: JSONEncoder
+    private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
 
     private init() {
         encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
+        compactEncoder = JSONEncoder()
+        compactEncoder.dateEncodingStrategy = .iso8601
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
     }
@@ -1303,6 +1306,7 @@ public final class AppRouteStore {
 
     /// Non-blocking log enqueue for high-frequency connection paths; flushes debounced on a background queue.
     public func enqueueLog(_ entry: FlowLogEntry, maxCount: Int = AppRouteConstants.maxFlowLogCount) {
+        let flushDelay: TimeInterval = (AppRouteConstants.currentProcessSource == "EXT") ? 2.0 : 1.0
         logBufferLock.lock()
         pendingLogs.append(entry)
         if pendingLogs.count > maxCount {
@@ -1313,7 +1317,7 @@ public final class AppRouteStore {
                 self?.flushLogs(maxCount: maxCount)
             }
             pendingFlushWork = work
-            logFlushQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
+            logFlushQueue.asyncAfter(deadline: .now() + flushDelay, execute: work)
         }
         logBufferLock.unlock()
     }
@@ -1335,17 +1339,19 @@ public final class AppRouteStore {
 
     private func writeLogBatch(_ batch: [FlowLogEntry], maxCount: Int) {
         guard !batch.isEmpty else { return }
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
-        var logs = loadLogsUnlocked()
-        for entry in batch {
-            logs.insert(entry, at: 0)
-        }
-        if logs.count > maxCount {
-            logs = Array(logs.prefix(maxCount))
-        }
-        if let data = try? encoder.encode(logs) {
-            try? data.write(to: url, options: .atomic)
+        autoreleasepool {
+            ioLock.lock(); defer { ioLock.unlock() }
+            guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.logFileName) else { return }
+            var logs = loadLogsUnlocked()
+            for entry in batch {
+                logs.insert(entry, at: 0)
+            }
+            if logs.count > maxCount {
+                logs = Array(logs.prefix(maxCount))
+            }
+            if let data = try? compactEncoder.encode(logs) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -1373,28 +1379,30 @@ public final class AppRouteStore {
 
     public func addTrafficDeltas(_ deltas: [TrafficUsageDelta]) {
         guard !deltas.isEmpty else { return }
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
-        var records: [String: TrafficUsageRecord] = [:]
-        if let data = try? Data(contentsOf: url),
-           let existing = try? decoder.decode([TrafficUsageRecord].self, from: data) {
-            for item in existing { records[item.id] = item }
-        }
-        let now = Date()
-        for delta in deltas where delta.uploadBytes > 0 || delta.downloadBytes > 0 {
-            var item = records[delta.key] ?? TrafficUsageRecord(
-                bundleId: delta.bundleId, routeID: delta.routeID, routeName: delta.routeName,
-                uploadBytes: 0, downloadBytes: 0, updatedAt: now
-            )
-            item.uploadBytes += delta.uploadBytes
-            item.downloadBytes += delta.downloadBytes
-            item.routeName = delta.routeName
-            item.updatedAt = now
-            records[delta.key] = item
-        }
-        let sorted = records.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(300).map { $0 }
-        if let data = try? encoder.encode(sorted) {
-            try? data.write(to: url, options: .atomic)
+        autoreleasepool {
+            ioLock.lock(); defer { ioLock.unlock() }
+            guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.trafficUsageFileName) else { return }
+            var records: [String: TrafficUsageRecord] = [:]
+            if let data = try? Data(contentsOf: url),
+               let existing = try? decoder.decode([TrafficUsageRecord].self, from: data) {
+                for item in existing { records[item.id] = item }
+            }
+            let now = Date()
+            for delta in deltas where delta.uploadBytes > 0 || delta.downloadBytes > 0 {
+                var item = records[delta.key] ?? TrafficUsageRecord(
+                    bundleId: delta.bundleId, routeID: delta.routeID, routeName: delta.routeName,
+                    uploadBytes: 0, downloadBytes: 0, updatedAt: now
+                )
+                item.uploadBytes += delta.uploadBytes
+                item.downloadBytes += delta.downloadBytes
+                item.routeName = delta.routeName
+                item.updatedAt = now
+                records[delta.key] = item
+            }
+            let sorted = records.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(200).map { $0 }
+            if let data = try? compactEncoder.encode(sorted) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -1499,15 +1507,17 @@ public final class AppRouteStore {
     }
 
     private func writeDiagnosticEventSync(_ entry: DiagnosticEvent, maxCount: Int) {
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.diagnosticEventFileName) else { return }
-        var events = loadDiagnosticEventsUnlocked()
-        events.insert(entry, at: 0)
-        if events.count > maxCount {
-            events = Array(events.prefix(maxCount))
-        }
-        if let data = try? encoder.encode(events) {
-            try? data.write(to: url, options: .atomic)
+        autoreleasepool {
+            ioLock.lock(); defer { ioLock.unlock() }
+            guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.diagnosticEventFileName) else { return }
+            var events = loadDiagnosticEventsUnlocked()
+            events.insert(entry, at: 0)
+            if events.count > maxCount {
+                events = Array(events.prefix(maxCount))
+            }
+            if let data = try? compactEncoder.encode(events) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -1528,10 +1538,12 @@ public final class AppRouteStore {
     }
 
     public func saveExtensionHeartbeat(_ heartbeat: ExtensionHeartbeat) {
-        ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.extensionHeartbeatFileName),
-              let data = try? encoder.encode(heartbeat) else { return }
-        try? data.write(to: url, options: .atomic)
+        autoreleasepool {
+            ioLock.lock(); defer { ioLock.unlock() }
+            guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.extensionHeartbeatFileName),
+                  let data = try? compactEncoder.encode(heartbeat) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     private static let exportTimestampFormatter: DateFormatter = {
@@ -1602,8 +1614,19 @@ public final class AppRouteStore {
             lines.append("- 扩展版本是否与当前安装包一致: \(versionMatch ? "一致 (YES)" : "不一致 (NO - 系统可能仍驻留旧版扩展进程)")")
             lines.append("- 最近启动时间: \(Self.exportTimestampFormatter.string(from: hb.bootAt))")
             lines.append("- 最近心跳时间: \(Self.exportTimestampFormatter.string(from: hb.updatedAt))")
-            lines.append("- 退出状态: \(hb.cleanExit ? "正常停止 (\(hb.stopReasonText ?? "code=\(hb.stopReasonCode ?? -1)"))" : "运行中或上次非正常终止")")
-            lines.append("- 扩展内存: 当前驻留 \(AppRouteConstants.formatMegabytes(hb.footprintBytes)), 峰值驻留 \(AppRouteConstants.formatMegabytes(hb.peakFootprintBytes)), 剩余可用预算 \(AppRouteConstants.formatMegabytes(hb.availableBytes))")
+            let hbAge = max(0, Int(now.timeIntervalSince(hb.updatedAt)))
+            let runStateText: String
+            if hb.cleanExit {
+                runStateText = "已正常停止 (\(hb.stopReasonText ?? "code=\(hb.stopReasonCode ?? -1)"))"
+            } else if hbAge <= 30 {
+                runStateText = "正常运行中 ✅ (心跳距今 \(hbAge)s)"
+            } else {
+                runStateText = "上次非正常终止或休眠 (最后心跳距今 \(hbAge)s)"
+            }
+            lines.append("- 进程状态: \(runStateText)")
+            let ceilingBytes = hb.footprintBytes + hb.availableBytes
+            let ceilingText = ceilingBytes > 0 ? " (系统扩展上限 \(AppRouteConstants.formatMegabytes(ceilingBytes)))" : ""
+            lines.append("- 扩展内存: 当前驻留 \(AppRouteConstants.formatMegabytes(hb.footprintBytes)), 峰值驻留 \(AppRouteConstants.formatMegabytes(hb.peakFootprintBytes)), 剩余可用预算 \(AppRouteConstants.formatMegabytes(hb.availableBytes))\(ceilingText)")
             lines.append("- 活跃连接: TCP \(hb.activeTCPCount) / UDP \(hb.activeUDPCount)")
             lines.append("- 核心累计启动次数(本进程): \(hb.coreStartCount) | 最近加载原因: \(hb.lastReloadReason)")
         } else {

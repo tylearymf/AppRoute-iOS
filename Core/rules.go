@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -25,7 +26,7 @@ var embeddedCNIPv4 string
 
 const (
 	maxRuleSetFetchBytes = 2 * 1024 * 1024 // 2 MB per remote RULE-SET
-	maxRulesPerBucket    = 60000           // Safety cap for iOS 50MB NetworkExtension memory limit
+	maxRulesPerBucket    = 15000           // Safety cap for iOS 15MB NEAppProxyProvider Jetsam limit
 	maxOrderedStages     = 32              // Safety cap on inline rule_set stages
 )
 
@@ -1188,6 +1189,7 @@ func LoadRulesFromFile(compiledRulesPath string) error {
 
 	clearDomainRouteCache()
 	runtime.GC()
+	debug.FreeOSMemory()
 	return nil
 }
 
@@ -1239,7 +1241,7 @@ func lookupDomainRouteCache(host string) (string, bool) {
 func storeDomainRouteCache(host, policy string) {
 	domainRouteCacheMu.Lock()
 	defer domainRouteCacheMu.Unlock()
-	if len(domainRouteCache) >= 2048 {
+	if len(domainRouteCache) >= 512 {
 		domainRouteCache = make(map[string]routeCacheEntry)
 	}
 	domainRouteCache[host] = routeCacheEntry{
