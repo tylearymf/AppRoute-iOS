@@ -526,7 +526,7 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     private static func isPeerClosedFlowError(_ err: Error) -> Bool {
         let ns = err as NSError
-        if ns.domain == NEAppProxyFlowErrorDomain && ns.code == NEAppProxyFlowError.peerClosed.rawValue {
+        if ns.domain == NEAppProxyErrorDomain && ns.code == NEAppProxyFlowError.Code.peerReset.rawValue {
             return true
         }
         return ns.localizedDescription.localizedCaseInsensitiveContains("peer closed")
