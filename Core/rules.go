@@ -2,11 +2,15 @@ package approutecore
 
 import (
 	_ "embed"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,10 +162,10 @@ func InjectCompiledRulesIntoSingBox(baseConfigJSON string, compiledRuleJSON stri
 	}
 
 	// Build route.rules in strict priority order:
-	// 1. global:<nodeId> -> always proxy via <nodeId> (zero sniff overhead)
-	// 2. action: "sniff" -> extract TLS SNI / HTTP Host for rule:* IP connections
-	// 3. Ordered Shadowrocket rule stages (exact top-to-bottom precedence)
-	// 4. FINAL policy for remaining rule:<nodeId> traffic
+	// 1. global:<nodeId> -> always proxy via <nodeId>
+	// 2. Ordered Shadowrocket rule stages (exact top-to-bottom precedence;
+	//    no unconditional SOCKS5 sniff, which would stall 300ms waiting for pre-0x00 payload)
+	// 3. FINAL policy for remaining rule:<nodeId> traffic
 	routeRules := make([]map[string]any, 0, len(nodeIDs)*4+16)
 
 	for _, id := range nodeIDs {
@@ -170,10 +174,6 @@ func InjectCompiledRulesIntoSingBox(baseConfigJSON string, compiledRuleJSON stri
 			"outbound":  id,
 		})
 	}
-
-	routeRules = append(routeRules, map[string]any{
-		"action": "sniff",
-	})
 
 	var ruleSets []map[string]any
 	cnCIDRs := loadEmbeddedCNIPv4()
@@ -781,4 +781,558 @@ func expandRemoteRuleSets(tasks []remoteRuleSetTask, rb *ruleBuilder) (int, int)
 	}
 	wg.Wait()
 	return int(successCount.Load()), int(failedCount.Load())
+}
+
+// MARK: - Compact Runtime Pre-Routing Engine (DecideRoute / LoadRulesFromFile)
+
+type ipv4Range struct {
+	start uint32
+	end   uint32
+}
+
+type compiledRuntimeStage struct {
+	policy     string
+	domains    map[string]struct{}
+	suffixes   map[string]struct{}
+	keywords   []string
+	prefixes   []netip.Prefix
+	hasGeoIPCN bool
+}
+
+type compiledRuleEngine struct {
+	stages        []compiledRuntimeStage
+	geoipCNPolicy string
+	finalPolicy   string
+	hasAnyIPRules bool
+}
+
+type routeCacheEntry struct {
+	policy    string
+	expiresAt time.Time
+}
+
+var (
+	cnIPOnce      sync.Once
+	cnIPv4Ranges  []ipv4Range
+	cnIPv6List    []netip.Prefix
+
+	runtimeRulesMu sync.RWMutex
+	runtimeEngine  *compiledRuleEngine
+
+	domainRouteCacheMu sync.Mutex
+	domainRouteCache   = make(map[string]routeCacheEntry)
+)
+
+// Verified Mainland China APNIC/CNNIC IPv6 blocks (never include broad 2400::/12,
+// which contains Google 2404:6800::/32 and Cloudflare 2400:cb00::/32).
+var embeddedCNIPv6CIDRs = []string{
+	"2408:8000::/20", // China Unicom
+	"2409:8000::/20", // China Mobile
+	"240e::/18",      // China Telecom
+	"2400:3200::/32", // Alibaba Cloud / AliDNS
+	"2402:4e00::/32", // Tencent Cloud / DNSPod
+	"2400:da00::/32", // Baidu Cloud
+	"2001:da8::/32",  // CERNET
+	"2001:250::/32",  // CERNET2
+}
+
+// High-frequency foreign domains that should go straight to proxy when not overridden
+// by an explicit .conf rule (avoids domestic DNS probe on known blocked services).
+var builtinKnownProxySuffixes = makeSuffixMap([]string{
+	"google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "1e100.net",
+	"youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "ggpht.com",
+	"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+	"anthropic.com", "claude.ai",
+	"github.com", "githubusercontent.com", "githubassets.com", "github.io",
+	"x.com", "twitter.com", "twimg.com", "t.co",
+	"telegram.org", "t.me", "tdesktop.com", "telegra.ph",
+	"discord.com", "discordapp.com", "discordapp.net",
+	"reddit.com", "redd.it", "redditmedia.com", "redditstatic.com",
+	"instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "messenger.com",
+	"whatsapp.com", "whatsapp.net", "threads.net",
+	"netflix.com", "nflxvideo.net", "nflximg.net",
+	"spotify.com", "scdn.co",
+	"tiktokv.com", "tiktokcdn.com",
+	"wikipedia.org", "wikimedia.org",
+	"huggingface.co", "docker.io", "docker.com", "npmjs.org", "pypi.org",
+	"medium.com", "substack.com", "nytimes.com", "wsj.com", "bbc.com", "bbc.co.uk",
+	"reuters.com", "bloomberg.com", "cloudflare-dns.com", "dns.google",
+})
+
+// High-frequency Chinese portals, apps, banks, and major domestic CDNs missing from
+// sr_top500_whitelist.conf, consulted only when GEOIP,CN is active and no explicit .conf
+// domain rule matched.
+var builtinCNDirectSuffixes = makeSuffixMap([]string{
+	"cn", "xn--fiqs8s", "xn--55qx5d", "xn--io0a7i",
+	"baidu.com", "bdstatic.com", "bdimg.com", "baidubce.com", "bcebos.com",
+	"qq.com", "gtimg.com", "gtimg.cn", "myqcloud.com", "qcloud.com", "tencent.com",
+	"tencent-cloud.net", "qpic.cn", "qlogo.cn", "servicewechat.com", "weiyun.com",
+	"taobao.com", "tmall.com", "tbcdn.cn", "alicdn.com", "aliyuncs.com", "aliyun.com",
+	"alibaba.com", "1688.com", "alipay.com", "alipayobjects.com", "amap.com",
+	"autonavi.com", "dingtalk.com", "cainiao.com", "ucweb.com",
+	"jd.com", "360buyimg.com", "jd.hk", "jcloudcs.com",
+	"bilibili.com", "hdslb.com", "biliapi.net", "biliapi.com", "bilivideo.com",
+	"bilivideo.cn", "acgvideo.com", "b23.tv",
+	"zhihu.com", "zhimg.com",
+	"xiaohongshu.com", "xhscdn.com",
+	"douyin.com", "iesdouyin.com", "douyincdn.com", "douyinpic.com",
+	"toutiao.com", "toutiaostatic.com", "pstatp.com", "byteimg.com", "bytedance.com",
+	"snssdk.com", "zijieapi.com", "byteacctimg.com",
+	"163.com", "126.com", "126.net", "127.net", "netease.com", "ydstatic.com", "lofter.com",
+	"meituan.com", "meituan.net", "dianping.com", "dpfile.com", "sankuai.com",
+	"pinduoduo.com", "yangkeduo.com", "pddpic.com",
+	"ctrip.com", "c-ctrip.com", "qunar.com", "qunarzz.com", "fliggy.com",
+	"kuaishou.com", "yximgs.com", "kwai.net",
+	"iqiyi.com", "iqiyipic.com", "71.am", "youku.com", "ykimg.com",
+	"mgtv.com", "hunantv.com", "ximalaya.com", "xmcdn.com",
+	"douban.com", "doubanio.com", "weibo.com", "weibo.cn", "sina.com.cn", "sinaimg.cn",
+	"sohu.com", "sohucs.com", "itc.cn", "ifeng.com", "hupu.com", "hoopchina.com.cn",
+	"smzdm.com", "zdmimg.com", "ngabbs.com",
+	"csdn.net", "csdnimg.cn", "gitee.com", "oschina.net", "cnblogs.com",
+	"eastmoney.com", "dfcfw.com", "xueqiu.com", "imedao.com",
+	"cmbchina.com", "ccb.com", "abchina.com", "bankcomm.com", "psbc.com",
+	"pingan.com", "citicbank.com", "cebbank.com", "unionpay.com", "95516.com",
+	"sf-express.com",
+	"mi.com", "xiaomi.com", "miui.com", "xiaomi.net",
+	"huawei.com", "vmall.com", "dbankcdn.com", "hicloud.com", "hihonor.com", "honor.com",
+	"oppo.com", "oppomobile.com", "heytapimage.com", "vivo.com",
+	"sogou.com", "sogoucdn.com", "qhimg.com", "360safe.com", "wandoujia.com", "tapimg.com",
+})
+
+func makeSuffixMap(list []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(list))
+	for _, s := range list {
+		s = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "."))
+		if s != "" {
+			m[s] = struct{}{}
+		}
+	}
+	return m
+}
+
+func initCNIPTables() {
+	cnIPOnce.Do(func() {
+		lines := strings.Split(embeddedCNIPv4, "\n")
+		ranges := make([]ipv4Range, 0, len(lines))
+		for _, l := range lines {
+			l = strings.TrimSpace(l)
+			if l == "" || strings.HasPrefix(l, "#") {
+				continue
+			}
+			p, err := netip.ParsePrefix(l)
+			if err != nil {
+				continue
+			}
+			p = p.Masked()
+			if !p.Addr().Is4() {
+				continue
+			}
+			b := p.Addr().As4()
+			start := binary.BigEndian.Uint32(b[:])
+			bits := p.Bits()
+			var mask uint32
+			if bits == 0 {
+				mask = 0
+			} else {
+				mask = ^uint32(0) << uint(32-bits)
+			}
+			end := start | ^mask
+			ranges = append(ranges, ipv4Range{start: start, end: end})
+		}
+		sort.Slice(ranges, func(i, j int) bool {
+			if ranges[i].start != ranges[j].start {
+				return ranges[i].start < ranges[j].start
+			}
+			return ranges[i].end < ranges[j].end
+		})
+		merged := ranges[:0]
+		for _, r := range ranges {
+			if len(merged) == 0 {
+				merged = append(merged, r)
+				continue
+			}
+			last := &merged[len(merged)-1]
+			if r.start <= last.end || (last.end != ^uint32(0) && r.start == last.end+1) {
+				if r.end > last.end {
+					last.end = r.end
+				}
+			} else {
+				merged = append(merged, r)
+			}
+		}
+		cnIPv4Ranges = merged
+
+		v6 := make([]netip.Prefix, 0, len(embeddedCNIPv6CIDRs))
+		for _, raw := range embeddedCNIPv6CIDRs {
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				v6 = append(v6, p.Masked())
+			}
+		}
+		cnIPv6List = v6
+	})
+}
+
+func isCNIP(addr netip.Addr) bool {
+	initCNIPTables()
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		v := binary.BigEndian.Uint32(b[:])
+		idx := sort.Search(len(cnIPv4Ranges), func(i int) bool {
+			return cnIPv4Ranges[i].end >= v
+		})
+		return idx < len(cnIPv4Ranges) && cnIPv4Ranges[idx].start <= v
+	}
+	if addr.Is6() {
+		for _, p := range cnIPv6List {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isLocalOrReservedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return true
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 0 || b[0] >= 240 {
+			return true
+		}
+		// 100.64.0.0/10 (CGNAT)
+		if b[0] == 100 && (b[1]&0xC0) == 64 {
+			return true
+		}
+		// 198.18.0.0/15 (Benchmark / FakeIP)
+		if b[0] == 198 && (b[1]&0xFE) == 18 {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSuffixSet(set map[string]struct{}, host string) bool {
+	if len(set) == 0 || host == "" {
+		return false
+	}
+	if _, ok := set[host]; ok {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] == '.' && i+1 < len(host) {
+			if _, ok := set[host[i+1:]]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *compiledRuntimeStage) matchesDomain(host string) bool {
+	if len(s.domains) > 0 {
+		if _, ok := s.domains[host]; ok {
+			return true
+		}
+	}
+	if matchSuffixSet(s.suffixes, host) {
+		return true
+	}
+	for _, kw := range s.keywords {
+		if kw != "" && strings.Contains(host, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *compiledRuntimeStage) matchesIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range s.prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	if s.hasGeoIPCN && isCNIP(addr) {
+		return true
+	}
+	return false
+}
+
+func buildRuntimeEngineFromCompiled(rules *CompiledRuleSet) *compiledRuleEngine {
+	makeStage := func(policy string, doms, sufs, kws, cidrs []string, geoCN bool) (compiledRuntimeStage, bool) {
+		st := compiledRuntimeStage{
+			policy:     policy,
+			hasGeoIPCN: geoCN,
+		}
+		if len(doms) > 0 {
+			st.domains = make(map[string]struct{}, len(doms))
+			for _, d := range doms {
+				if v := strings.ToLower(strings.TrimSpace(d)); v != "" {
+					st.domains[v] = struct{}{}
+				}
+			}
+		}
+		if len(sufs) > 0 {
+			st.suffixes = makeSuffixMap(sufs)
+		}
+		if len(kws) > 0 {
+			st.keywords = make([]string, 0, len(kws))
+			for _, k := range kws {
+				if v := strings.ToLower(strings.TrimSpace(k)); v != "" {
+					st.keywords = append(st.keywords, v)
+				}
+			}
+		}
+		if len(cidrs) > 0 {
+			st.prefixes = make([]netip.Prefix, 0, len(cidrs))
+			for _, raw := range cidrs {
+				if norm, ok := normalizeCIDR(raw); ok {
+					if p, err := netip.ParsePrefix(norm); err == nil {
+						st.prefixes = append(st.prefixes, p.Masked())
+					}
+				}
+			}
+		}
+		nonEmpty := len(st.domains) > 0 || len(st.suffixes) > 0 || len(st.keywords) > 0 || len(st.prefixes) > 0 || st.hasGeoIPCN
+		return st, nonEmpty
+	}
+
+	eng := &compiledRuleEngine{
+		geoipCNPolicy: rules.GeoIPCNPolicy,
+		finalPolicy:   rules.FinalPolicy,
+	}
+	if eng.finalPolicy == "" {
+		eng.finalPolicy = "proxy"
+	}
+
+	if len(rules.Stages) > 0 {
+		for _, src := range rules.Stages {
+			if st, ok := makeStage(src.Policy, src.Domains, src.Suffixes, src.Keywords, src.CIDRs, src.HasGeoIPCN); ok {
+				if len(st.prefixes) > 0 || st.hasGeoIPCN {
+					eng.hasAnyIPRules = true
+				}
+				eng.stages = append(eng.stages, st)
+			}
+		}
+	} else {
+		if st, ok := makeStage("reject", rules.RejectDomains, rules.RejectSuffixes, rules.RejectKeywords, rules.RejectCIDRs, rules.GeoIPCNPolicy == "reject"); ok {
+			if len(st.prefixes) > 0 || st.hasGeoIPCN {
+				eng.hasAnyIPRules = true
+			}
+			eng.stages = append(eng.stages, st)
+		}
+		if st, ok := makeStage("proxy", rules.ProxyDomains, rules.ProxySuffixes, rules.ProxyKeywords, rules.ProxyCIDRs, rules.GeoIPCNPolicy == "proxy"); ok {
+			if len(st.prefixes) > 0 || st.hasGeoIPCN {
+				eng.hasAnyIPRules = true
+			}
+			eng.stages = append(eng.stages, st)
+		}
+		if st, ok := makeStage("direct", rules.DirectDomains, rules.DirectSuffixes, rules.DirectKeywords, rules.DirectCIDRs, rules.GeoIPCNPolicy == "direct"); ok {
+			if len(st.prefixes) > 0 || st.hasGeoIPCN {
+				eng.hasAnyIPRules = true
+			}
+			eng.stages = append(eng.stages, st)
+		}
+	}
+	return eng
+}
+
+// LoadRulesFromFile loads a compiled Shadowrocket rules JSON file directly in Go into the
+// compact in-memory pre-routing engine. When compiledRulesPath is empty or missing, the
+// embedded default ruleset is loaded instead.
+func LoadRulesFromFile(compiledRulesPath string) error {
+	var raw []byte
+	path := strings.TrimSpace(compiledRulesPath)
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err == nil && len(bytesTrimSpace(data)) > 0 {
+			raw = data
+		}
+	}
+	if len(raw) == 0 {
+		defJSON, err := ParseShadowrocketConf("", false)
+		if err != nil {
+			return err
+		}
+		raw = []byte(defJSON)
+	}
+	var compiled CompiledRuleSet
+	if err := json.Unmarshal(raw, &compiled); err != nil {
+		return fmt.Errorf("invalid compiled rule JSON: %w", err)
+	}
+	raw = nil
+
+	initCNIPTables()
+	eng := buildRuntimeEngineFromCompiled(&compiled)
+	compiled = CompiledRuleSet{}
+
+	runtimeRulesMu.Lock()
+	runtimeEngine = eng
+	runtimeRulesMu.Unlock()
+
+	clearDomainRouteCache()
+	runtime.GC()
+	return nil
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func getRuntimeRuleEngine() *compiledRuleEngine {
+	runtimeRulesMu.RLock()
+	eng := runtimeEngine
+	runtimeRulesMu.RUnlock()
+	if eng != nil {
+		return eng
+	}
+	_ = LoadRulesFromFile("")
+	runtimeRulesMu.RLock()
+	eng = runtimeEngine
+	runtimeRulesMu.RUnlock()
+	if eng != nil {
+		return eng
+	}
+	return &compiledRuleEngine{finalPolicy: "proxy"}
+}
+
+func clearDomainRouteCache() {
+	domainRouteCacheMu.Lock()
+	domainRouteCache = make(map[string]routeCacheEntry)
+	domainRouteCacheMu.Unlock()
+}
+
+func lookupDomainRouteCache(host string) (string, bool) {
+	domainRouteCacheMu.Lock()
+	defer domainRouteCacheMu.Unlock()
+	entry, ok := domainRouteCache[host]
+	if !ok || time.Now().After(entry.expiresAt) {
+		if ok {
+			delete(domainRouteCache, host)
+		}
+		return "", false
+	}
+	return entry.policy, true
+}
+
+func storeDomainRouteCache(host, policy string) {
+	domainRouteCacheMu.Lock()
+	defer domainRouteCacheMu.Unlock()
+	if len(domainRouteCache) >= 2048 {
+		domainRouteCache = make(map[string]routeCacheEntry)
+	}
+	domainRouteCache[host] = routeCacheEntry{
+		policy:    policy,
+		expiresAt: time.Now().Add(10 * time.Minute),
+	}
+}
+
+func normalizeRouteHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if strings.HasPrefix(h, "[") {
+		if end := strings.IndexByte(h, ']'); end > 1 {
+			h = h[1:end]
+		}
+	} else if strings.Count(h, ":") == 1 {
+		if idx := strings.IndexByte(h, ':'); idx > 0 {
+			h = h[:idx]
+		}
+	}
+	if zone := strings.IndexByte(h, '%'); zone != -1 {
+		h = h[:zone]
+	}
+	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	return h
+}
+
+// DecideRoute returns "direct", "proxy", or "reject" for a host (domain or IP literal)
+// using the loaded Shadowrocket ruleset, reverse DNS cache, CN IPv4/IPv6 tables, and
+// a fast domestic DoH probe for long-tail unknown domains.
+func DecideRoute(host string) string {
+	clean := normalizeRouteHost(host)
+	if clean == "" {
+		return "direct"
+	}
+
+	eng := getRuntimeRuleEngine()
+
+	// 1. IP literal branch (IPv4 / IPv6)
+	if addr, err := netip.ParseAddr(clean); err == nil {
+		addr = addr.Unmap()
+		if isLocalOrReservedAddr(addr) {
+			return "direct"
+		}
+		cachedDom := lookupIPDomain(addr)
+		for i := range eng.stages {
+			st := &eng.stages[i]
+			if cachedDom != "" && st.matchesDomain(cachedDom) {
+				return st.policy
+			}
+			if st.matchesIP(addr) {
+				return st.policy
+			}
+		}
+		if cachedDom != "" && eng.geoipCNPolicy != "" {
+			if matchSuffixSet(builtinKnownProxySuffixes, cachedDom) {
+				return eng.finalPolicy
+			}
+			if matchSuffixSet(builtinCNDirectSuffixes, cachedDom) {
+				return eng.geoipCNPolicy
+			}
+		}
+		return eng.finalPolicy
+	}
+
+	// 2. Domain branch
+	if policy, ok := lookupDomainRouteCache(clean); ok {
+		return policy
+	}
+
+	// Pass 1: Explicit Shadowrocket domain stages (exact top-to-bottom precedence)
+	for i := range eng.stages {
+		if eng.stages[i].matchesDomain(clean) {
+			policy := eng.stages[i].policy
+			storeDomainRouteCache(clean, policy)
+			return policy
+		}
+	}
+
+	// Pass 2: Built-in high-frequency proxy & CN direct suffix tables (only when GEOIP,CN is active)
+	if eng.geoipCNPolicy != "" {
+		if matchSuffixSet(builtinKnownProxySuffixes, clean) {
+			storeDomainRouteCache(clean, eng.finalPolicy)
+			return eng.finalPolicy
+		}
+		if matchSuffixSet(builtinCNDirectSuffixes, clean) {
+			storeDomainRouteCache(clean, eng.geoipCNPolicy)
+			return eng.geoipCNPolicy
+		}
+	}
+
+	// Pass 3: Long-tail unknown domain -> fast domestic DoH A-record check for GEOIP,CN / IP-CIDR
+	if eng.hasAnyIPRules {
+		if ip, ok := probeDomesticA(clean); ok {
+			for i := range eng.stages {
+				if eng.stages[i].matchesIP(ip) {
+					policy := eng.stages[i].policy
+					storeDomainRouteCache(clean, policy)
+					return policy
+				}
+			}
+		}
+	}
+
+	storeDomainRouteCache(clean, eng.finalPolicy)
+	return eng.finalPolicy
 }

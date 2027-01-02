@@ -500,6 +500,7 @@ struct SubscriptionNodePayload: Codable {
     let protocolType: String
     let host: String
     let port: Int
+    let udpDisabled: Bool?
     let outboundJSON: String
 }
 

@@ -1827,6 +1827,7 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func refreshAll() {
+        AppRouteStore.shared.ensureRuntimeArtifactsSynced()
         config = AppRouteStore.shared.loadConfig()
         logs = AppRouteStore.shared.loadLogs()
         trafficUsage = AppRouteStore.shared.loadTrafficUsage()
@@ -1839,7 +1840,7 @@ struct ContentView: View {
         // Bump when builtin default_shadowrocket.conf changes so existing installs on the
         // builtin profile automatically pick up fixes without touching custom rules.
         let builtinRevisionKey = "approute.builtinRulesRevision"
-        let builtinRevision = 2
+        let builtinRevision = 3
         let hasCompiled = AppRouteStore.shared.hasCompiledRulesFile()
         let currentCfg = AppRouteStore.shared.loadConfig()
         let isBuiltinProfile = currentCfg.ruleSourceURL == nil &&
@@ -2453,7 +2454,7 @@ struct ContentView: View {
                 }
                 let nodes = analysis.nodes.map {
                     ProxyNode(id: $0.id, name: $0.name, protocolType: $0.protocolType, host: $0.host,
-                              port: UInt16(clamping: $0.port), outboundJSON: $0.outboundJSON)
+                              port: UInt16(clamping: $0.port), udpDisabled: $0.udpDisabled ?? false, outboundJSON: $0.outboundJSON)
                 }
                 let currentSource = config.subscriptionSources.first(where: { $0.id == source.id }) ?? source
                 let result = SubscriptionImportResult(

@@ -310,7 +310,9 @@ struct ImportSubscriptionSheet: View {
                 let nodes = report.nodes.map {
                     ProxyNode(
                         id: $0.id, name: $0.name, protocolType: $0.protocolType,
-                        host: $0.host, port: UInt16(clamping: $0.port), outboundJSON: $0.outboundJSON
+                        host: $0.host, port: UInt16(clamping: $0.port),
+                        udpDisabled: $0.udpDisabled ?? false,
+                        outboundJSON: $0.outboundJSON
                     )
                 }
                 previewResult = SubscriptionImportResult(

@@ -112,10 +112,14 @@ public enum AppRouteConstants {
     }()
 
     public static let configFileName = "approute_config.json"
+    public static let runtimeConfigFileName = "approute_runtime.json"
+    public static let runtimeSingBoxFileName = "approute_singbox.json"
     public static let logFileName = "approute_logs.json"
     public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
     public static let directNodeId = "DIRECT"
+    public static let singBoxSecretPlaceholder = "__APPROUTE_SESSION_SECRET__"
+    public static let defaultLocalSocksPort: UInt16 = 10808
 }
 
 public enum RouteMode: String, Codable, CaseIterable, Identifiable {
@@ -149,8 +153,13 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
     public var port: UInt16
     public var username: String
     public var password: String
+    public var udpDisabled: Bool
     public var outboundJSON: String?
     public var subscriptionSourceId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, protocolType, host, port, username, password, udpDisabled, outboundJSON, subscriptionSourceId
+    }
 
     /// Picks a sensible default proxy node, skipping leftover announcement/notice entries.
     public static func preferredDefault(from nodes: [ProxyNode]) -> ProxyNode? {
@@ -172,6 +181,7 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
         port: UInt16,
         username: String = "",
         password: String = "",
+        udpDisabled: Bool = false,
         outboundJSON: String? = nil,
         subscriptionSourceId: String? = nil
     ) {
@@ -182,8 +192,23 @@ public struct ProxyNode: Codable, Identifiable, Hashable {
         self.port = port
         self.username = username
         self.password = password
+        self.udpDisabled = udpDisabled
         self.outboundJSON = outboundJSON
         self.subscriptionSourceId = subscriptionSourceId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        protocolType = try c.decodeIfPresent(String.self, forKey: .protocolType) ?? "SOCKS5"
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(UInt16.self, forKey: .port)
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
+        udpDisabled = try c.decodeIfPresent(Bool.self, forKey: .udpDisabled) ?? false
+        outboundJSON = try c.decodeIfPresent(String.self, forKey: .outboundJSON)
+        subscriptionSourceId = try c.decodeIfPresent(String.self, forKey: .subscriptionSourceId)
     }
 
     public func resolvedSingBoxOutboundDict() -> [String: Any] {
@@ -562,6 +587,193 @@ public struct AppRouteConfig: Codable {
         }
         return str
     }
+
+    /// Builds a minimal runtime snapshot for the 50MB-capped NetworkExtension:
+    /// - `runtime`: only enabled rules + metadata for the 1–5 actually referenced nodes (no `outboundJSON`).
+    /// - `singBoxJSON`: minimal sing-box config with ONLY those active outbounds + domestic IPv4 DNS.
+    public func makeRuntimeSnapshot(
+        rulesSignature: String,
+        listenPort: UInt16 = AppRouteConstants.defaultLocalSocksPort,
+        secretPlaceholder: String = AppRouteConstants.singBoxSecretPlaceholder
+    ) -> (runtime: ExtensionRuntimeConfig, singBoxJSON: String) {
+        let enabledRules = rules.filter(\.enabled)
+        var activeNodeIDs = Set<String>()
+        for r in enabledRules where r.routeMode != .direct && r.targetNodeId != AppRouteConstants.directNodeId {
+            activeNodeIDs.insert(r.targetNodeId)
+        }
+        if defaultRouteMode != .direct && defaultNodeId != AppRouteConstants.directNodeId {
+            activeNodeIDs.insert(defaultNodeId)
+        }
+
+        let activeProxyNodes = nodes.filter { activeNodeIDs.contains($0.id) }
+        let runtimeNodes = activeProxyNodes.map {
+            RuntimeProxyNode(
+                id: $0.id,
+                name: $0.name,
+                protocolType: $0.protocolType,
+                host: $0.host,
+                port: $0.port,
+                username: $0.username,
+                password: $0.password,
+                udpDisabled: $0.udpDisabled
+            )
+        }
+        let runtimeRules = enabledRules.map {
+            RuntimeAppRule(bundleId: $0.bundleId, targetNodeId: $0.targetNodeId, routeMode: $0.routeMode)
+        }
+
+        var users: [[String: String]] = []
+        var outbounds: [[String: Any]] = [
+            ["type": "direct", "tag": "direct"],
+            ["type": "block", "tag": "block"]
+        ]
+        var routeRules: [[String: Any]] = []
+
+        for node in activeProxyNodes {
+            users.append(["username": "global:\(node.id)", "password": secretPlaceholder])
+            users.append(["username": "rule:\(node.id)", "password": secretPlaceholder])
+            outbounds.append(node.resolvedSingBoxOutboundDict())
+            routeRules.append([
+                "auth_user": ["global:\(node.id)", "rule:\(node.id)"],
+                "outbound": node.id
+            ])
+        }
+
+        if users.isEmpty {
+            users.append(["username": "__direct__", "password": secretPlaceholder])
+        }
+
+        let singBoxRoot: [String: Any] = [
+            "log": [
+                "disabled": true,
+                "level": "error"
+            ],
+            "dns": [
+                "servers": [
+                    [
+                        "tag": "dns-cn",
+                        "address": "223.5.5.5",
+                        "detour": "direct"
+                    ],
+                    [
+                        "tag": "dns-cn-backup",
+                        "address": "119.29.29.29",
+                        "detour": "direct"
+                    ]
+                ],
+                "final": "dns-cn",
+                "strategy": "ipv4_only"
+            ],
+            "inbounds": [
+                [
+                    "type": "socks",
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": Int(listenPort),
+                    "users": users
+                ]
+            ],
+            "outbounds": outbounds,
+            "route": [
+                "rules": routeRules,
+                "final": "direct"
+            ]
+        ]
+
+        let singBoxJSON: String
+        if let data = try? JSONSerialization.data(withJSONObject: singBoxRoot, options: [.sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            singBoxJSON = str
+        } else {
+            singBoxJSON = "{}"
+        }
+
+        let runtime = ExtensionRuntimeConfig(
+            isEnabled: isEnabled,
+            rejectQUIC443: rejectQUIC443,
+            defaultNodeId: defaultNodeId,
+            defaultRouteMode: defaultRouteMode,
+            totalNodeCount: nodes.count,
+            activeNodes: runtimeNodes,
+            activeRules: runtimeRules,
+            rulesSignature: rulesSignature
+        )
+        return (runtime, singBoxJSON)
+    }
+}
+
+public struct RuntimeProxyNode: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var protocolType: String
+    public var host: String
+    public var port: UInt16
+    public var username: String
+    public var password: String
+    public var udpDisabled: Bool
+
+    public init(
+        id: String,
+        name: String,
+        protocolType: String,
+        host: String,
+        port: UInt16,
+        username: String = "",
+        password: String = "",
+        udpDisabled: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.protocolType = protocolType
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+        self.udpDisabled = udpDisabled
+    }
+}
+
+public struct RuntimeAppRule: Codable, Hashable {
+    public var bundleId: String
+    public var targetNodeId: String
+    public var routeMode: RouteMode
+
+    public init(bundleId: String, targetNodeId: String, routeMode: RouteMode) {
+        self.bundleId = bundleId
+        self.targetNodeId = targetNodeId
+        self.routeMode = routeMode
+    }
+}
+
+public struct ExtensionRuntimeConfig: Codable, Equatable {
+    public var isEnabled: Bool
+    public var rejectQUIC443: Bool
+    public var defaultNodeId: String
+    public var defaultRouteMode: RouteMode
+    public var totalNodeCount: Int
+    public var activeNodes: [RuntimeProxyNode]
+    public var activeRules: [RuntimeAppRule]
+    public var rulesSignature: String
+
+    public init(
+        isEnabled: Bool = false,
+        rejectQUIC443: Bool = true,
+        defaultNodeId: String = AppRouteConstants.directNodeId,
+        defaultRouteMode: RouteMode = .direct,
+        totalNodeCount: Int = 0,
+        activeNodes: [RuntimeProxyNode] = [],
+        activeRules: [RuntimeAppRule] = [],
+        rulesSignature: String = "builtin"
+    ) {
+        self.isEnabled = isEnabled
+        self.rejectQUIC443 = rejectQUIC443
+        self.defaultNodeId = defaultNodeId
+        self.defaultRouteMode = defaultRouteMode
+        self.totalNodeCount = totalNodeCount
+        self.activeNodes = activeNodes
+        self.activeRules = activeRules
+        self.rulesSignature = rulesSignature
+    }
 }
 
 public struct TrafficUsageRecord: Codable, Identifiable {
@@ -665,12 +877,83 @@ public final class AppRouteStore {
 
     public func loadConfig() -> AppRouteConfig {
         ioLock.lock(); defer { ioLock.unlock() }
+        return loadConfigUnlocked()
+    }
+
+    private func loadConfigUnlocked() -> AppRouteConfig {
         guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.configFileName),
               let data = try? Data(contentsOf: url),
               let cfg = try? decoder.decode(AppRouteConfig.self, from: data) else {
             return AppRouteConfig.defaultConfig()
         }
         return cfg
+    }
+
+    private func rulesSignatureUnlocked(in dir: URL) -> String {
+        let url = dir.appendingPathComponent(AppRouteConstants.compiledRulesFileName)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return "builtin"
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "file:\(size):\(Int64(mtime * 1000))"
+    }
+
+    @discardableResult
+    private func writeRuntimeArtifactsUnlocked(for config: AppRouteConfig, in dir: URL) -> ExtensionRuntimeConfig {
+        let rulesSig = rulesSignatureUnlocked(in: dir)
+        let snapshot = config.makeRuntimeSnapshot(rulesSignature: rulesSig)
+        let runtimeURL = dir.appendingPathComponent(AppRouteConstants.runtimeConfigFileName)
+        let singBoxURL = dir.appendingPathComponent(AppRouteConstants.runtimeSingBoxFileName)
+        if let runtimeData = try? encoder.encode(snapshot.runtime) {
+            try? runtimeData.write(to: runtimeURL, options: .atomic)
+        }
+        if let singBoxData = snapshot.singBoxJSON.data(using: .utf8) {
+            try? singBoxData.write(to: singBoxURL, options: .atomic)
+        }
+        return snapshot.runtime
+    }
+
+    /// Ensures minimal extension runtime files exist (e.g. immediately after app upgrade).
+    public func ensureRuntimeArtifactsSynced() {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let dir = containerURL() else { return }
+        let runtimeURL = dir.appendingPathComponent(AppRouteConstants.runtimeConfigFileName)
+        let singBoxURL = dir.appendingPathComponent(AppRouteConstants.runtimeSingBoxFileName)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: runtimeURL.path) || !fm.fileExists(atPath: singBoxURL.path) {
+            let cfg = loadConfigUnlocked()
+            _ = writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
+        }
+    }
+
+    /// Extension-only lightweight loader: reads only the ~2KB `approute_runtime.json` without
+    /// touching the full `approute_config.json` or multi-MB `approute_rules.json`.
+    /// Falls back to a one-time migration build if upgrading from an older version.
+    public func loadRuntimeConfig() -> ExtensionRuntimeConfig {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let dir = containerURL() else {
+            return ExtensionRuntimeConfig()
+        }
+        let runtimeURL = dir.appendingPathComponent(AppRouteConstants.runtimeConfigFileName)
+        let singBoxURL = dir.appendingPathComponent(AppRouteConstants.runtimeSingBoxFileName)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: runtimeURL.path),
+           fm.fileExists(atPath: singBoxURL.path),
+           let data = try? Data(contentsOf: runtimeURL),
+           let runtime = try? decoder.decode(ExtensionRuntimeConfig.self, from: data) {
+            return runtime
+        }
+        let cfg = loadConfigUnlocked()
+        return writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
+    }
+
+    public func runtimeSingBoxFileURL() -> URL? {
+        containerURL()?.appendingPathComponent(AppRouteConstants.runtimeSingBoxFileName)
+    }
+
+    public func compiledRulesFileURL() -> URL? {
+        containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName)
     }
 
     @discardableResult
@@ -687,6 +970,7 @@ public final class AppRouteStore {
         let url = dir.appendingPathComponent(AppRouteConstants.configFileName)
         do {
             try data.write(to: url, options: .atomic)
+            _ = writeRuntimeArtifactsUnlocked(for: config, in: dir)
             lastWriteErrorMessage = nil
             return true
         } catch {
@@ -703,6 +987,8 @@ public final class AppRouteStore {
         if let dir = containerURL() {
             let names = [
                 AppRouteConstants.configFileName,
+                AppRouteConstants.runtimeConfigFileName,
+                AppRouteConstants.runtimeSingBoxFileName,
                 AppRouteConstants.logFileName,
                 AppRouteConstants.trafficUsageFileName,
                 AppRouteConstants.compiledRulesFileName,
@@ -877,12 +1163,15 @@ public final class AppRouteStore {
     @discardableResult
     public func saveCompiledRulesJSON(_ json: String) -> Bool {
         ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName),
+        guard let dir = containerURL(),
               let data = json.data(using: .utf8) else {
             return false
         }
+        let url = dir.appendingPathComponent(AppRouteConstants.compiledRulesFileName)
         do {
             try data.write(to: url, options: .atomic)
+            let cfg = loadConfigUnlocked()
+            _ = writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
             return true
         } catch {
             return false
@@ -891,7 +1180,10 @@ public final class AppRouteStore {
 
     public func clearCompiledRules() {
         ioLock.lock(); defer { ioLock.unlock() }
-        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.compiledRulesFileName) else { return }
+        guard let dir = containerURL() else { return }
+        let url = dir.appendingPathComponent(AppRouteConstants.compiledRulesFileName)
         try? FileManager.default.removeItem(at: url)
+        let cfg = loadConfigUnlocked()
+        _ = writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
     }
 }

@@ -7,20 +7,21 @@ import AppRouteCore
 final class AppProxyProvider: NEAppProxyProvider {
 
     private let lock = NSLock()
-    private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
+    private var runtimeConfig: ExtensionRuntimeConfig = AppRouteStore.shared.loadRuntimeConfig()
     private var activeFlows: [String: NSHashTable<NEAppProxyFlow>] = [:]
-    private var activeTCPConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var activeTCPConnections: [ObjectIdentifier: Network.NWConnection] = [:]
     private var activeUDPSessions: [ObjectIdentifier: UDPFlowSession] = [:]
     private let forwardQueue = DispatchQueue(label: "approute.proxy.forward", qos: .userInitiated, attributes: .concurrent)
 
-    private let localSocksPort: UInt16 = 10808
+    private let localSocksPort: UInt16 = AppRouteConstants.defaultLocalSocksPort
     private let sessionSecret = UUID().uuidString
     private var lastCoreSignature = ""
+    private var lastRulesSignature = ""
     private var lastGlobalRouteSignature = ""
 
     private struct ResolvedRoute {
         let mode: RouteMode
-        let node: ProxyNode?
+        let node: RuntimeProxyNode?
 
         var socksUsername: String? {
             guard let node, mode != .direct else { return nil }
@@ -100,17 +101,16 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     private var isMasterEnabled: Bool {
         lock.lock(); defer { lock.unlock() }
-        return config.isEnabled
+        return runtimeConfig.isEnabled
     }
 
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
         _ = reloadConfigAndCore(forceRestart: true)
-        let enabled = isMasterEnabled
-        let running = ApproutecoreIsRunning()
-        let nodeCount: Int = {
+        let (enabled, activeCount, totalCount): (Bool, Int, Int) = {
             lock.lock(); defer { lock.unlock() }
-            return config.nodes.count
+            return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
         }()
+        let running = ApproutecoreIsRunning()
         if !enabled {
             AppRouteStore.shared.appendLog(
                 FlowLogEntry(
@@ -126,7 +126,7 @@ final class AppProxyProvider: NEAppProxyProvider {
                     bundleId: "SYSTEM",
                     destination: "127.0.0.1:\(localSocksPort)",
                     routedVia: running ? "SING-BOX" : "DIRECT-ONLY",
-                    status: running ? "sing-box 核心已启动 (\(nodeCount) 节点)" : "核心未启动（仅直连可用）"
+                    status: running ? "sing-box 核心已启动 (加载 \(activeCount)/\(totalCount) 节点)" : "核心未启动（仅直连可用）"
                 )
             )
         }
@@ -148,24 +148,23 @@ final class AppProxyProvider: NEAppProxyProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let msg = String(data: messageData, encoding: .utf8) ?? ""
         let reloadOutcome = reloadConfigAndCore(forceRestart: msg == "__master_on__")
-        let enabled = isMasterEnabled
-        let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
-        let nodeCount: Int = {
+        let (enabled, activeCount, totalCount): (Bool, Int, Int) = {
             lock.lock(); defer { lock.unlock() }
-            return config.nodes.count
+            return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
         }()
+        let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
         if msg == "__ping__" {
             let masterState = enabled ? "总开关开启" : "总开关已关闭"
             AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(masterState), \(coreState))")
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(masterState), \(coreState), 活跃\(activeCount)/\(totalCount))")
             )
-            completionHandler?(Data("pong (\(masterState), \(coreState), \(nodeCount)节点)".utf8))
+            completionHandler?(Data("pong (\(masterState), \(coreState), 活跃\(activeCount)/\(totalCount)节点)".utf8))
             return
         }
         if msg == "__master_off__" {
             // Force standby direct mode in memory even if shared-file read raced with the UI write.
             lock.lock()
-            config.isEnabled = false
+            runtimeConfig.isEnabled = false
             lastCoreSignature = ""
             lock.unlock()
             if ApproutecoreIsRunning() {
@@ -183,7 +182,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         if msg == "__master_on__" {
             let closed = closeAllFlows()
             AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "SING-BOX", status: "总开关已开启 (\(coreState))，重置 \(closed) 条连接")
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "SING-BOX", status: "总开关已开启 (\(coreState), 加载 \(activeCount)/\(totalCount) 节点)，重置 \(closed) 条连接")
             )
             AppRouteStore.shared.flushLogs()
             completionHandler?(Data("总开关已开启 (\(coreState))，重置 \(closed) 条连接".utf8))
@@ -237,21 +236,30 @@ final class AppProxyProvider: NEAppProxyProvider {
         let resolved = resolveRoute(for: bundleId)
 
         if let tcpFlow = flow as? NEAppProxyTCPFlow {
+            guard let (targetEndpoint, cleanHost, _, destLabel) = extractEndpoint(from: tcpFlow) else {
+                return false
+            }
             trackFlow(tcpFlow, bundleId: bundleId)
-            return handleTCPFlow(tcpFlow, bundleId: bundleId, route: resolved)
+            forwardQueue.async { [weak self] in
+                self?.startTCPFlow(tcpFlow, targetEndpoint: targetEndpoint, cleanHost: cleanHost, destLabel: destLabel, bundleId: bundleId, route: resolved)
+            }
+            return true
         } else if let udpFlow = flow as? NEAppProxyUDPFlow {
             trackFlow(udpFlow, bundleId: bundleId)
             let shouldRejectQUIC: Bool = {
                 lock.lock(); defer { lock.unlock() }
-                return config.isEnabled && resolved.mode != .direct && config.rejectQUIC443
+                return runtimeConfig.isEnabled && resolved.mode != .direct && runtimeConfig.rejectQUIC443
             }()
             let flowKey = ObjectIdentifier(udpFlow)
             let session = UDPFlowSession(
                 flow: udpFlow,
                 bundleId: bundleId,
+                routeMode: resolved.mode,
                 socksUsername: resolved.socksUsername,
                 routeLabel: resolved.logLabel,
                 routeID: resolved.node?.id ?? AppRouteConstants.directNodeId,
+                nodeHost: resolved.node?.host ?? "",
+                nodeUDPDisabled: resolved.node?.udpDisabled ?? false,
                 rejectQUIC443: shouldRejectQUIC,
                 useSingBox: ApproutecoreIsRunning(),
                 localSocksPort: localSocksPort,
@@ -271,72 +279,138 @@ final class AppProxyProvider: NEAppProxyProvider {
         return false
     }
 
-    // MARK: - sing-box Core Lifecycle
+    // MARK: - sing-box Core Lifecycle (Minimal Runtime Storage Split)
+
     private func reloadConfigAndCore(forceRestart: Bool) -> (restartedCore: Bool, shouldResetAllFlows: Bool) {
-        let fresh = AppRouteStore.shared.loadConfig()
-        let compiledRules = AppRouteStore.shared.loadCompiledRulesJSON()
+        let fresh = AppRouteStore.shared.loadRuntimeConfig()
         let sigEncoder = JSONEncoder()
         sigEncoder.outputFormatting = [.sortedKeys]
-        let nodesSig = (try? sigEncoder.encode(fresh.nodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let sig = "\(nodesSig)|rules:\(compiledRules.count):\(compiledRules)"
-        let globalSig = "\(fresh.isEnabled)|\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)"
+        let nodesSig = (try? sigEncoder.encode(fresh.activeNodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let coreSig = "\(fresh.isEnabled)|\(nodesSig)"
+        let globalSig = "\(fresh.isEnabled)|\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)|\(fresh.rulesSignature)"
 
         lock.lock()
-        let wasEnabled = config.isEnabled
-        config = fresh
+        let wasEnabled = runtimeConfig.isEnabled
+        runtimeConfig = fresh
         let globalChanged = !lastGlobalRouteSignature.isEmpty && globalSig != lastGlobalRouteSignature
         lastGlobalRouteSignature = globalSig
         if !fresh.isEnabled {
             lastCoreSignature = ""
             lock.unlock()
+            UDPFlowSession.resetUDPCircuitBreaker()
             if ApproutecoreIsRunning() {
                 var stopErr: NSError?
                 ApproutecoreStop(&stopErr)
             }
             return (false, wasEnabled || globalChanged)
         }
-        let needRestart = forceRestart || sig != lastCoreSignature || !ApproutecoreIsRunning()
+        let needRulesReload = forceRestart || fresh.rulesSignature != lastRulesSignature
+        if needRulesReload {
+            lastRulesSignature = fresh.rulesSignature
+        }
+        let needRestart = forceRestart || coreSig != lastCoreSignature || !ApproutecoreIsRunning()
         if needRestart {
-            lastCoreSignature = sig
+            lastCoreSignature = coreSig
         }
         lock.unlock()
 
-        if needRestart, let baseJSON = fresh.buildSingBoxConfigJSON(listenPort: localSocksPort, secret: sessionSecret) {
-            var injectErr: NSError?
-            let injected = ApproutecoreInjectCompiledRulesIntoSingBox(baseJSON, compiledRules, &injectErr)
-            let finalJSON = (injectErr == nil && !injected.isEmpty) ? injected : baseJSON
+        if needRulesReload {
+            let rulesPath: String
+            if let url = AppRouteStore.shared.compiledRulesFileURL(),
+               FileManager.default.fileExists(atPath: url.path) {
+                rulesPath = url.path
+            } else {
+                rulesPath = ""
+            }
+            var ruleErr: NSError?
+            _ = ApproutecoreLoadRulesFromFile(rulesPath, &ruleErr)
+        }
 
-            var err: NSError?
-            let ok = ApproutecoreStart(finalJSON, &err)
-            if !ok {
-                AppRouteStore.shared.appendLog(
-                    FlowLogEntry(
-                        bundleId: "SYSTEM",
-                        destination: "-",
-                        routedVia: "ERROR",
-                        status: "sing-box 启动失败: \(err?.localizedDescription ?? "unknown")"
-                    )
+        if needRestart {
+            UDPFlowSession.resetUDPCircuitBreaker()
+            if let singBoxPath = AppRouteStore.shared.runtimeSingBoxFileURL()?.path {
+                var err: NSError?
+                let ok = ApproutecoreStartFromFile(
+                    singBoxPath,
+                    AppRouteConstants.singBoxSecretPlaceholder,
+                    sessionSecret,
+                    &err
                 )
+                if !ok {
+                    AppRouteStore.shared.appendLog(
+                        FlowLogEntry(
+                            bundleId: "SYSTEM",
+                            destination: "-",
+                            routedVia: "ERROR",
+                            status: "sing-box 启动失败: \(err?.localizedDescription ?? "unknown")"
+                        )
+                    )
+                }
             }
         }
         return (needRestart, needRestart || globalChanged)
     }
 
     // MARK: - TCP Forwarding
-    private func handleTCPFlow(_ flow: NEAppProxyTCPFlow, bundleId: String, route: ResolvedRoute) -> Bool {
-        guard let (targetEndpoint, destLabel) = extractEndpoint(from: flow) else {
-            return false
-        }
 
+    private func startTCPFlow(
+        _ flow: NEAppProxyTCPFlow,
+        targetEndpoint: Network.NWEndpoint,
+        cleanHost: String,
+        destLabel: String,
+        bundleId: String,
+        route: ResolvedRoute
+    ) {
         let params = NWParameters.tcp
         let routeLabel: String
+        let trafficRouteID: String
+        var useProxy = false
 
-        if Self.isPrivateOrLocalEndpoint(targetEndpoint) {
-            // Private/loopback/link-local/multicast TCP destinations always go native direct,
-            // regardless of route mode (prevents LAN traffic from hitting remote proxy nodes).
+        if UDPFlowSession.isPrivateOrLocalIP(cleanHost) {
             params.preferNoProxies = true
             routeLabel = "DIRECT (本地)"
-        } else if let node = route.node, let socksUser = route.socksUsername {
+            trafficRouteID = AppRouteConstants.directNodeId
+        } else if route.mode == .direct || route.node == nil {
+            params.preferNoProxies = true
+            routeLabel = "DIRECT"
+            trafficRouteID = AppRouteConstants.directNodeId
+        } else if route.mode == .rule {
+            let decision = ApproutecoreDecideRoute(cleanHost)
+            if decision == "reject" {
+                let rejectErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
+                flow.closeReadWithError(rejectErr)
+                flow.closeWriteWithError(rejectErr)
+                recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: "REJECT [规则]", statusPrefix: "已拦截", reason: "命中拦截规则")
+                return
+            } else if decision == "direct" {
+                params.preferNoProxies = true
+                routeLabel = "DIRECT [规则]"
+                trafficRouteID = AppRouteConstants.directNodeId
+            } else {
+                useProxy = true
+                routeLabel = route.logLabel
+                trafficRouteID = route.node?.id ?? AppRouteConstants.directNodeId
+            }
+        } else {
+            useProxy = true
+            routeLabel = route.logLabel
+            trafficRouteID = route.node?.id ?? AppRouteConstants.directNodeId
+        }
+
+        var finalRouteLabel = routeLabel
+        var finalTrafficRouteID = trafficRouteID
+
+        if useProxy, let node = route.node, let socksUser = route.socksUsername {
+            // Fast-fail raw IPv6 literals on IPv4-only proxy nodes BEFORE flow.open so
+            // Happy Eyeballs and WebRTC ICE fall back to IPv4 in <1ms instead of fake-connecting
+            // and dying with 0 bytes downloaded.
+            if UDPFlowSession.isIPv6Literal(cleanHost) && !UDPFlowSession.isIPv6Literal(node.host) {
+                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ENETUNREACH))
+                flow.closeReadWithError(err)
+                flow.closeWriteWithError(err)
+                return
+            }
+
             if ApproutecoreIsRunning(), let socksPort = Network.NWEndpoint.Port(rawValue: localSocksPort) {
                 let proxyEndpoint = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: socksPort)
                 var proxyConfig = ProxyConfiguration(socksv5Proxy: proxyEndpoint)
@@ -345,7 +419,6 @@ final class AppProxyProvider: NEAppProxyProvider {
                 let privacy = NWParameters.PrivacyContext(description: "AppRoute-\(bundleId)")
                 privacy.proxyConfigurations = [proxyConfig]
                 params.setPrivacyContext(privacy)
-                routeLabel = route.logLabel
             } else if let directPort = Network.NWEndpoint.Port(rawValue: node.port),
                       (node.protocolType.uppercased() == "SOCKS5" || node.protocolType.uppercased() == "HTTP") {
                 let proxyEndpoint = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(node.host), port: directPort)
@@ -358,18 +431,16 @@ final class AppProxyProvider: NEAppProxyProvider {
                 let privacy = NWParameters.PrivacyContext(description: "AppRoute-Fallback-\(bundleId)")
                 privacy.proxyConfigurations = [proxyConfig]
                 params.setPrivacyContext(privacy)
-                routeLabel = route.mode == .rule ? "\(node.name) [降级全局]" : node.name
+                finalRouteLabel = route.mode == .rule ? "\(node.name) [降级全局]" : node.name
             } else {
                 params.preferNoProxies = true
-                routeLabel = "DIRECT (核心未就绪)"
+                finalRouteLabel = "DIRECT (核心未就绪)"
+                finalTrafficRouteID = AppRouteConstants.directNodeId
             }
-        } else {
-            params.preferNoProxies = true
-            routeLabel = "DIRECT"
         }
 
         let flowKey = ObjectIdentifier(flow)
-        let connection = NWConnection(to: targetEndpoint, using: params)
+        let connection = Network.NWConnection(to: targetEndpoint, using: params)
         lock.lock()
         activeTCPConnections[flowKey] = connection
         lock.unlock()
@@ -383,14 +454,14 @@ final class AppProxyProvider: NEAppProxyProvider {
         let stateLock = NSLock()
         var loggedReady = false
 
-        let failFlow: (Error?, String?) -> Void = { [weak self] err, explicitReason in
+        let failFlow: (Error?, String?, Bool) -> Void = { [weak self] err, explicitReason, suppressLog in
             if lifecycle.forceFinish() {
                 stateLock.lock()
                 let wasReady = loggedReady
                 stateLock.unlock()
-                if let self, !wasReady {
+                if let self, !wasReady, !suppressLog {
                     let reason = explicitReason ?? self.shortTCPError(err)
-                    self.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, statusPrefix: "未连通", reason: reason)
+                    self.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel, statusPrefix: "未连通", reason: reason)
                 }
                 connection.stateUpdateHandler = nil
                 flow.closeReadWithError(err)
@@ -400,18 +471,24 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
 
         let timeoutWork = DispatchWorkItem {
-            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), "连接超时(15s)")
+            failFlow(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), "连接超时(15s)", false)
         }
         lifecycle.setConnectTimeout(timeoutWork)
         forwardQueue.asyncAfter(deadline: .now() + 15, execute: timeoutWork)
 
-        connection.stateUpdateHandler = { [weak self] (state: NWConnection.State) in
+        connection.stateUpdateHandler = { [weak self] (state: Network.NWConnection.State) in
             switch state {
             case .ready:
                 lifecycle.cancelConnectTimeout()
                 flow.open(withLocalEndpoint: nil) { openErr in
                     if let openErr {
-                        failFlow(openErr, "打开流失败: \((openErr as NSError).localizedDescription)")
+                        // Silently reclaim speculative/Happy-Eyeballs sockets cancelled by the app itself
+                        // so they don't spam failure logs or consume the throttle slot for real errors.
+                        if Self.isPeerClosedFlowError(openErr) {
+                            failFlow(openErr, nil, true)
+                        } else {
+                            failFlow(openErr, "打开流失败: \((openErr as NSError).localizedDescription)", false)
+                        }
                         return
                     }
                     stateLock.lock()
@@ -420,17 +497,24 @@ final class AppProxyProvider: NEAppProxyProvider {
                     stateLock.unlock()
                     if !alreadyLogged {
                         AppRouteStore.shared.enqueueLog(
-                            FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, status: "已连通")
+                            FlowLogEntry(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel, status: "已连通")
                         )
                     }
-                    self?.pump(flow: flow, connection: connection, lifecycle: lifecycle, bundleId: bundleId, route: route, routeLabel: routeLabel) { reason in
-                        self?.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: routeLabel, statusPrefix: "异常断连", reason: reason)
+                    self?.pump(
+                        flow: flow,
+                        connection: connection,
+                        lifecycle: lifecycle,
+                        bundleId: bundleId,
+                        routeID: finalTrafficRouteID,
+                        routeLabel: finalRouteLabel
+                    ) { reason in
+                        self?.recordTCPFailure(bundleId: bundleId, destination: destLabel, routedVia: finalRouteLabel, statusPrefix: "异常断连", reason: reason)
                     }
                 }
             case .waiting(let err):
-                failFlow(err, nil)
+                failFlow(err, nil, false)
             case .failed(let err):
-                failFlow(err, nil)
+                failFlow(err, nil, false)
             case .cancelled:
                 _ = lifecycle.forceFinish()
             default:
@@ -438,17 +522,24 @@ final class AppProxyProvider: NEAppProxyProvider {
             }
         }
         connection.start(queue: forwardQueue)
-        return true
+    }
+
+    private static func isPeerClosedFlowError(_ err: Error) -> Bool {
+        let ns = err as NSError
+        if ns.domain == NEAppProxyFlowErrorDomain && ns.code == NEAppProxyFlowError.peerClosed.rawValue {
+            return true
+        }
+        return ns.localizedDescription.localizedCaseInsensitiveContains("peer closed")
     }
 
     private var tcpFailureLogTimes: [String: TimeInterval] = [:]
 
     private func recordTCPFailure(bundleId: String, destination: String, routedVia: String, statusPrefix: String, reason: String) {
         let now = Date().timeIntervalSince1970
-        let key = "\(bundleId)|\(destination)"
+        let key = "\(bundleId)|\(destination)|\(statusPrefix)"
         lock.lock()
         let last = tcpFailureLogTimes[key] ?? 0
-        guard now - last > 20 else {
+        guard now - last > 8 else {
             lock.unlock()
             return
         }
@@ -474,14 +565,13 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     private func pump(
         flow: NEAppProxyTCPFlow,
-        connection: NWConnection,
+        connection: Network.NWConnection,
         lifecycle: TCPConnectionLifecycle,
         bundleId: String,
-        route: ResolvedRoute,
+        routeID: String,
         routeLabel: String,
         onEarlyError: @escaping (String) -> Void
     ) {
-        let routeID = route.node?.id ?? AppRouteConstants.directNodeId
         let pumpLock = NSLock()
         var downloadedBytes = 0
 
@@ -579,54 +669,57 @@ final class AppProxyProvider: NEAppProxyProvider {
         return obj["nodeID"] as? String ?? ""
     }
 
-    private static func isPrivateOrLocalEndpoint(_ endpoint: Network.NWEndpoint) -> Bool {
-        guard case let .hostPort(host, _) = endpoint else { return false }
-        let hostStr: String
-        switch host {
-        case .name(let name, _):
-            hostStr = name
-        case .ipv4(let addr):
-            hostStr = "\(addr)"
-        case .ipv6(let addr):
-            hostStr = "\(addr)"
-        @unknown default:
-            hostStr = "\(host)"
-        }
-        return UDPFlowSession.isPrivateOrLocalIP(hostStr)
-    }
-
-    private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String)? {
+    private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String, UInt16, String)? {
         if #available(iOS 18.0, *) {
             let ep: Network.NWEndpoint = flow.remoteFlowEndpoint
-            return (ep, "\(ep)")
+            if case let .hostPort(host, port) = ep {
+                let rawHost: String
+                switch host {
+                case .name(let name, _):
+                    rawHost = name
+                case .ipv4(let addr):
+                    rawHost = "\(addr)"
+                case .ipv6(let addr):
+                    rawHost = "\(addr)"
+                @unknown default:
+                    rawHost = "\(host)"
+                }
+                let clean = UDPFlowSession.stripZoneID(rawHost)
+                let label = clean.contains(":") ? "[\(clean)]:\(port.rawValue)" : "\(clean):\(port.rawValue)"
+                return (ep, clean, port.rawValue, label)
+            }
+            return (ep, UDPFlowSession.stripZoneID("\(ep)"), 0, "\(ep)")
         }
         if let hostEp = flow.remoteEndpoint as? NWHostEndpoint,
            let port = Network.NWEndpoint.Port(hostEp.port) {
             let ep = Network.NWEndpoint.hostPort(host: Network.NWEndpoint.Host(hostEp.hostname), port: port)
-            return (ep, "\(hostEp.hostname):\(hostEp.port)")
+            let clean = UDPFlowSession.stripZoneID(hostEp.hostname)
+            let label = clean.contains(":") ? "[\(clean)]:\(port.rawValue)" : "\(clean):\(port.rawValue)"
+            return (ep, clean, port.rawValue, label)
         }
         return nil
     }
 
     // MARK: - Flow Tracking
+
     private func resolveRoute(for bundleId: String) -> ResolvedRoute {
         lock.lock(); defer { lock.unlock() }
-        guard config.isEnabled else {
+        guard runtimeConfig.isEnabled else {
             return ResolvedRoute(mode: .direct, node: nil)
         }
         let mode: RouteMode
         let targetId: String
-        if let matched = config.rules.first(where: { $0.enabled && $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) {
+        if let matched = runtimeConfig.activeRules.first(where: { $0.bundleId.caseInsensitiveCompare(bundleId) == .orderedSame }) {
             mode = matched.routeMode
             targetId = matched.targetNodeId
         } else {
-            mode = config.defaultRouteMode
-            targetId = config.defaultNodeId
+            mode = runtimeConfig.defaultRouteMode
+            targetId = runtimeConfig.defaultNodeId
         }
         if mode == .direct || targetId == AppRouteConstants.directNodeId {
             return ResolvedRoute(mode: .direct, node: nil)
         }
-        guard let node = config.nodes.first(where: { $0.id == targetId }) else {
+        guard let node = runtimeConfig.activeNodes.first(where: { $0.id == targetId }) else {
             return ResolvedRoute(mode: .direct, node: nil)
         }
         return ResolvedRoute(mode: mode, node: node)

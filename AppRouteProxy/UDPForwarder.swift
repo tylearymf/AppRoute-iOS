@@ -4,15 +4,20 @@ import NetworkExtension
 import Network
 import AppRouteCore
 
-/// Handles a single NEAppProxyUDPFlow, forwarding datagrams either through the embedded
-/// sing-box SOCKS5 UDP Associate relay or directly via NWConnection(.udp), with optional
-/// precise blocking of UDP port 443 (QUIC -> TCP fallback).
+/// Handles a single NEAppProxyUDPFlow, performing route-aware split forwarding:
+/// - Port 53 -> split-DNS via ApproutecoreResolveDoH (domestic DNS for CN, proxy DoH + AAAA/HTTPS suppression for proxied)
+/// - Local / CN direct -> native direct UDP (allowing domestic QUIC)
+/// - Proxied UDP -> fast-fail IPv6 literals (ENETUNREACH), fast-fail UDP-disabled or circuit-broken nodes (ECONNREFUSED),
+///   and SOCKS5 UDP Associate via embedded sing-box for healthy UDP-capable nodes.
 final class UDPFlowSession {
     private let flow: NEAppProxyUDPFlow
     private let bundleId: String
+    private let routeMode: RouteMode
     private let socksUsername: String?
     private let routeLabel: String
     private let routeID: String
+    private let nodeHost: String
+    private let nodeUDPDisabled: Bool
     private let rejectQUIC443: Bool
     private let useSingBox: Bool
     private let localSocksPort: UInt16
@@ -23,7 +28,7 @@ final class UDPFlowSession {
     private let lock = NSLock()
     private var isClosed = false
     private var loggedFirstPacket = false
-    private var forwardedAnyNon443 = false
+    private var forwardedAnyPacket = false
     private var lastActivityTime = ProcessInfo.processInfo.systemUptime
     private var idleTimer: DispatchSourceTimer?
     private var lastDNSFailureLogAt: TimeInterval = 0
@@ -31,15 +36,16 @@ final class UDPFlowSession {
     private var proxiedReplyCount = 0
     private var lastProxiedTarget = ""
     private var didLogSilentUDP = false
+    private var hostDecisions: [String: String] = [:]
 
-    private var effectiveRouteLabel: String {
+    private var effectiveProxiedRouteLabel: String {
         if socksUsername != nil {
             return useSingBox ? routeLabel : "DIRECT (UDP降级)"
         }
         return "DIRECT"
     }
 
-    private var effectiveRouteID: String {
+    private var effectiveProxiedRouteID: String {
         (socksUsername != nil && useSingBox) ? routeID : AppRouteConstants.directNodeId
     }
 
@@ -54,12 +60,53 @@ final class UDPFlowSession {
     private var directConns: [String: Network.NWConnection] = [:]
     private let maxDirectConns = 32
 
+    // Per-node runtime dead-UDP circuit breaker (10-minute TTL)
+    private static let udpCircuitLock = NSLock()
+    private static var brokenUDPNodes: [String: TimeInterval] = [:]
+    private static let udpCircuitTTL: TimeInterval = 600
+
+    static func isNodeUDPCircuitBroken(_ nodeID: String) -> Bool {
+        guard nodeID != AppRouteConstants.directNodeId else { return false }
+        let now = Date().timeIntervalSince1970
+        udpCircuitLock.lock()
+        defer { udpCircuitLock.unlock() }
+        guard let markedAt = brokenUDPNodes[nodeID] else { return false }
+        if now - markedAt > udpCircuitTTL {
+            brokenUDPNodes.removeValue(forKey: nodeID)
+            return false
+        }
+        return true
+    }
+
+    static func markNodeUDPCircuitBroken(_ nodeID: String) {
+        guard nodeID != AppRouteConstants.directNodeId else { return }
+        udpCircuitLock.lock()
+        brokenUDPNodes[nodeID] = Date().timeIntervalSince1970
+        udpCircuitLock.unlock()
+    }
+
+    static func clearNodeUDPCircuitBroken(_ nodeID: String) {
+        guard nodeID != AppRouteConstants.directNodeId else { return }
+        udpCircuitLock.lock()
+        brokenUDPNodes.removeValue(forKey: nodeID)
+        udpCircuitLock.unlock()
+    }
+
+    static func resetUDPCircuitBreaker() {
+        udpCircuitLock.lock()
+        brokenUDPNodes.removeAll()
+        udpCircuitLock.unlock()
+    }
+
     init(
         flow: NEAppProxyUDPFlow,
         bundleId: String,
+        routeMode: RouteMode,
         socksUsername: String?,
         routeLabel: String,
         routeID: String,
+        nodeHost: String,
+        nodeUDPDisabled: Bool,
         rejectQUIC443: Bool,
         useSingBox: Bool,
         localSocksPort: UInt16,
@@ -69,9 +116,12 @@ final class UDPFlowSession {
     ) {
         self.flow = flow
         self.bundleId = bundleId
+        self.routeMode = routeMode
         self.socksUsername = socksUsername
         self.routeLabel = routeLabel
         self.routeID = routeID
+        self.nodeHost = nodeHost
+        self.nodeUDPDisabled = nodeUDPDisabled
         self.rejectQUIC443 = rejectQUIC443
         self.useSingBox = useSingBox
         self.localSocksPort = localSocksPort
@@ -138,6 +188,7 @@ final class UDPFlowSession {
         socksRelayConn = nil
         directConns.removeAll()
         pendingPackets.removeAll()
+        hostDecisions.removeAll()
         lock.unlock()
 
         reportSilentUDPIfNeeded(force: true)
@@ -171,7 +222,9 @@ final class UDPFlowSession {
                     guard let (host, port) = Self.extractHostPort(from: ep) else { return nil }
                     return (data, host, port)
                 }
-                self.processDatagramBatch(pairs)
+                self.queue.async {
+                    self.processDatagramBatch(pairs)
+                }
             }
         } else {
             flow.readDatagrams { [weak self] (datagrams: [Data]?, endpoints, err: Error?) in
@@ -192,31 +245,102 @@ final class UDPFlowSession {
                         pairs.append((datagrams[i], hostEp.hostname, port))
                     }
                 }
-                self.processDatagramBatch(pairs)
+                self.queue.async {
+                    self.processDatagramBatch(pairs)
+                }
             }
         }
     }
 
+    private func cachedRuleDecision(for host: String) -> String {
+        lock.lock()
+        if let existing = hostDecisions[host] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let decision = ApproutecoreDecideRoute(host)
+        lock.lock()
+        if hostDecisions.count > 64 {
+            hostDecisions.removeAll(keepingCapacity: true)
+        }
+        hostDecisions[host] = decision
+        lock.unlock()
+        return decision
+    }
+
     private func processDatagramBatch(_ pairs: [(Data, String, UInt16)]) {
-        var saw443 = false
-        var sawNon443 = false
-        for (data, host, port) in pairs {
-            if rejectQUIC443 && port == 443 {
-                saw443 = true
+        var sawBlocked = false
+        var sawIPv6Blocked = false
+        var sawForwarded = false
+
+        for (data, rawHost, port) in pairs {
+            let cleanHost = Self.stripZoneID(rawHost)
+
+            if port == 53 {
+                sawForwarded = true
+                handleDNSDatagram(rawHost: rawHost, port: port, data: data)
                 continue
             }
-            sawNon443 = true
-            handleDatagram(host: host, port: port, data: data)
+
+            if Self.isPrivateOrLocalIP(cleanHost) {
+                sawForwarded = true
+                handleDirectDatagram(host: rawHost, port: port, data: data, label: "DIRECT (本地)")
+                continue
+            }
+
+            if routeMode == .direct || socksUsername == nil {
+                sawForwarded = true
+                handleDirectDatagram(host: rawHost, port: port, data: data, label: "DIRECT")
+                continue
+            }
+
+            if routeMode == .rule {
+                let decision = cachedRuleDecision(for: cleanHost)
+                if decision == "reject" {
+                    sawBlocked = true
+                    continue
+                }
+                if decision == "direct" {
+                    // Domestic direct traffic bypasses QUIC 443 blocking and sing-box relay.
+                    sawForwarded = true
+                    handleDirectDatagram(host: rawHost, port: port, data: data, label: "DIRECT [规则]")
+                    continue
+                }
+            }
+
+            // Proxied UDP path (.global or .rule -> "proxy")
+            if rejectQUIC443 && port == 443 {
+                sawBlocked = true
+                continue
+            }
+            if Self.isIPv6Literal(cleanHost) && !Self.isIPv6Literal(nodeHost) {
+                sawIPv6Blocked = true
+                continue
+            }
+            if useSingBox && (nodeUDPDisabled || Self.isNodeUDPCircuitBroken(routeID)) {
+                sawBlocked = true
+                continue
+            }
+
+            sawForwarded = true
+            handleProxiedDatagram(host: cleanHost, port: port, data: data)
         }
 
-        if saw443 && !sawNon443 {
+        if !sawForwarded {
             lock.lock()
-            let hasForwarded = forwardedAnyNon443
+            let hasForwarded = forwardedAnyPacket
             lock.unlock()
             if !hasForwarded {
-                let quicErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
-                close(with: quicErr)
-                return
+                if sawIPv6Blocked {
+                    close(with: NSError(domain: NSPOSIXErrorDomain, code: Int(ENETUNREACH)))
+                    return
+                }
+                if sawBlocked {
+                    close(with: NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED)))
+                    return
+                }
             }
         }
 
@@ -228,11 +352,12 @@ final class UDPFlowSession {
         }
     }
 
-    private func writeDatagramToApp(_ data: Data, host: String, port: UInt16) {
-        if port != 53 {
+    private func writeDatagramToApp(_ data: Data, host: String, port: UInt16, isProxiedReply: Bool) {
+        if isProxiedReply && port != 53 {
             lock.lock()
             proxiedReplyCount += 1
             lock.unlock()
+            Self.clearNodeUDPCircuitBroken(routeID)
         }
         if #available(iOS 18.0, *) {
             if let nwPort = Network.NWEndpoint.Port(rawValue: port) {
@@ -245,68 +370,75 @@ final class UDPFlowSession {
         }
     }
 
-    private func handleDatagram(host: String, port: UInt16, data: Data) {
+    private func markForwardedAndShouldLog() -> (closed: Bool, shouldLog: Bool) {
         lock.lock()
-        if isClosed {
-            lock.unlock()
-            return
-        }
+        defer { lock.unlock() }
+        if isClosed { return (true, false) }
         lastActivityTime = ProcessInfo.processInfo.systemUptime
-        forwardedAnyNon443 = true
+        forwardedAnyPacket = true
         let shouldLog = !loggedFirstPacket
         if shouldLog { loggedFirstPacket = true }
-        lock.unlock()
+        return (false, shouldLog)
+    }
 
-        if port == 53 {
-            // DNS queries must not be pushed into generic UDP relay (private gateway DNS like
-            // 10.0.0.10 or link-local fe80::1 blackholes there). Use TCP DoH via the bound proxy.
-            let label = (socksUsername != nil && useSingBox) ? "DNS(DoH)" : "DIRECT"
-            if Self.shouldLogDNSEntry(for: bundleId) {
-                AppRouteStore.shared.enqueueLog(
-                    FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
-                )
-            }
-            if let socksUser = socksUsername, useSingBox {
-                sendDNSViaDoH(username: socksUser, host: host, port: port, payload: data)
-            } else {
-                sendDirectUDP(host: host, port: port, payload: data)
-            }
-            return
-        }
+    private func handleDNSDatagram(rawHost: String, port: UInt16, data: Data) {
+        let state = markForwardedAndShouldLog()
+        if state.closed { return }
 
-        if Self.isPrivateOrLocalIP(host) {
-            if shouldLog {
-                AppRouteStore.shared.enqueueLog(
-                    FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: "DIRECT (本地)", status: "UDP")
-                )
-            }
-            sendDirectUDP(host: host, port: port, payload: data)
-            return
-        }
-
-        let measuredRouteName = effectiveRouteLabel
-        TrafficTracker.shared.add(bundleId: bundleId, routeID: effectiveRouteID, routeName: measuredRouteName, uploadBytes: Int64(data.count), downloadBytes: 0)
-
-        if shouldLog {
+        let label = (socksUsername != nil && useSingBox) ? "DNS(DoH)" : "DIRECT"
+        if Self.shouldLogDNSEntry(for: bundleId) {
             AppRouteStore.shared.enqueueLog(
-                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: measuredRouteName, status: "UDP")
+                FlowLogEntry(bundleId: bundleId, destination: "\(rawHost):\(port)", routedVia: label, status: "UDP")
+            )
+        }
+        if let socksUser = socksUsername, useSingBox {
+            sendDNSViaDoH(username: socksUser, host: rawHost, port: port, payload: data)
+        } else {
+            sendDirectUDP(host: rawHost, port: port, payload: data, routeLabel: "DIRECT")
+        }
+    }
+
+    private func handleDirectDatagram(host: String, port: UInt16, data: Data, label: String) {
+        let state = markForwardedAndShouldLog()
+        if state.closed { return }
+        TrafficTracker.shared.add(bundleId: bundleId, routeID: AppRouteConstants.directNodeId, routeName: label, uploadBytes: Int64(data.count), downloadBytes: 0)
+        if state.shouldLog {
+            AppRouteStore.shared.enqueueLog(
+                FlowLogEntry(bundleId: bundleId, destination: "\(host):\(port)", routedVia: label, status: "UDP")
+            )
+        }
+        sendDirectUDP(host: host, port: port, payload: data, routeLabel: label)
+    }
+
+    private func handleProxiedDatagram(host: String, port: UInt16, data: Data) {
+        let state = markForwardedAndShouldLog()
+        if state.closed { return }
+
+        let measuredRouteName = effectiveProxiedRouteLabel
+        TrafficTracker.shared.add(bundleId: bundleId, routeID: effectiveProxiedRouteID, routeName: measuredRouteName, uploadBytes: Int64(data.count), downloadBytes: 0)
+
+        if state.shouldLog {
+            let dest = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+            AppRouteStore.shared.enqueueLog(
+                FlowLogEntry(bundleId: bundleId, destination: dest, routedVia: measuredRouteName, status: "UDP")
             )
         }
 
         if let socksUser = socksUsername, useSingBox {
+            let dest = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
             lock.lock()
             proxiedSentCount += 1
-            lastProxiedTarget = "\(host):\(port)"
+            lastProxiedTarget = dest
             let shouldScheduleCheck = proxiedSentCount == 1
             lock.unlock()
             if shouldScheduleCheck {
-                queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                     self?.reportSilentUDPIfNeeded(force: false)
                 }
             }
             sendViaSocks5UDP(username: socksUser, host: host, port: port, payload: data)
         } else {
-            sendDirectUDP(host: host, port: port, payload: data)
+            sendDirectUDP(host: host, port: port, payload: data, routeLabel: measuredRouteName)
         }
     }
 
@@ -316,7 +448,7 @@ final class UDPFlowSession {
             lock.unlock()
             return
         }
-        guard proxiedSentCount >= 3, proxiedReplyCount == 0 else {
+        guard proxiedSentCount >= 4, proxiedReplyCount == 0 else {
             lock.unlock()
             return
         }
@@ -324,9 +456,14 @@ final class UDPFlowSession {
         let target = lastProxiedTarget
         let sent = proxiedSentCount
         let label = routeLabel
+        let failedRouteID = routeID
         lock.unlock()
 
+        Self.markNodeUDPCircuitBroken(failedRouteID)
         Self.logSilentUDPThrottled(bundleId: bundleId, target: target, sent: sent, routeLabel: label)
+        if !force {
+            close(with: NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED)))
+        }
     }
 
     private static let silentUDPLock = NSLock()
@@ -345,7 +482,7 @@ final class UDPFlowSession {
         lastSilentUDPTimes[key] = now
         silentUDPLock.unlock()
         AppRouteStore.shared.enqueueLog(
-            FlowLogEntry(bundleId: bundleId, destination: target, routedVia: routeLabel, status: "UDP无回包(发\(sent)收0)")
+            FlowLogEntry(bundleId: bundleId, destination: target, routedVia: routeLabel, status: "UDP无回包(已熔断切TCP, 发\(sent)收0)")
         )
     }
 
@@ -363,7 +500,26 @@ final class UDPFlowSession {
         return true
     }
 
-    static func isPrivateOrLocalIP(_ host: String) -> Bool {
+    static func stripZoneID(_ raw: String) -> String {
+        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.hasPrefix("[") && h.hasSuffix("]") && h.count > 2 {
+            h = String(h.dropFirst().dropLast())
+        }
+        if let pct = h.firstIndex(of: "%") {
+            h = String(h[..<pct])
+        }
+        return h
+    }
+
+    static func isIPv6Literal(_ raw: String) -> Bool {
+        let host = stripZoneID(raw)
+        guard host.contains(":") else { return false }
+        var v6 = in6_addr()
+        return inet_pton(AF_INET6, host, &v6) == 1
+    }
+
+    static func isPrivateOrLocalIP(_ raw: String) -> Bool {
+        let host = stripZoneID(raw)
         var v4 = in_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
             let b = withUnsafeBytes(of: &v4) { Array($0) }
@@ -407,9 +563,9 @@ final class UDPFlowSession {
 
             if err == nil, resultData.count >= 12 {
                 self.touchActivity()
-                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: "DNS(DoH)", uploadBytes: 0, downloadBytes: Int64(resultData.count))
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveProxiedRouteID, routeName: "DNS(DoH)", uploadBytes: 0, downloadBytes: Int64(resultData.count))
                 // Answer with the original requested server address as source so the app's socket accepts it.
-                self.writeDatagramToApp(resultData, host: host, port: port)
+                self.writeDatagramToApp(resultData, host: host, port: port, isProxiedReply: false)
             } else {
                 let now = Date().timeIntervalSince1970
                 self.lock.lock()
@@ -421,14 +577,14 @@ final class UDPFlowSession {
                         FlowLogEntry(bundleId: self.bundleId, destination: "DNS DoH失败回退直连(\(host))", routedVia: "DNS", status: "UDP")
                     )
                 }
-                self.sendDirectUDP(host: host, port: port, payload: payload)
+                self.sendDirectUDP(host: host, port: port, payload: payload, routeLabel: "DIRECT")
             }
         }
     }
 
     // MARK: - Direct UDP Forwarding
 
-    private func sendDirectUDP(host: String, port: UInt16, payload: Data) {
+    private func sendDirectUDP(host: String, port: UInt16, payload: Data, routeLabel: String) {
         let key = "\(host):\(port)"
         lock.lock()
         if isClosed {
@@ -458,7 +614,7 @@ final class UDPFlowSession {
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                self?.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
+                self?.receiveDirectLoop(conn: conn, key: key, host: host, port: port, routeLabel: routeLabel)
             case .waiting, .failed, .cancelled:
                 conn.stateUpdateHandler = nil
                 self?.removeDirectConn(key: key)
@@ -470,7 +626,7 @@ final class UDPFlowSession {
         conn.send(content: payload, completion: .contentProcessed { _ in })
     }
 
-    private func receiveDirectLoop(conn: Network.NWConnection, key: String, host: String, port: UInt16) {
+    private func receiveDirectLoop(conn: Network.NWConnection, key: String, host: String, port: UInt16, routeLabel: String) {
         conn.receiveMessage { [weak self] data, _, _, err in
             guard let self else { return }
             self.lock.lock()
@@ -484,10 +640,10 @@ final class UDPFlowSession {
 
             if let data, !data.isEmpty {
                 self.touchActivity()
-                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
-                self.writeDatagramToApp(data, host: host, port: port)
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: AppRouteConstants.directNodeId, routeName: routeLabel, uploadBytes: 0, downloadBytes: Int64(data.count))
+                self.writeDatagramToApp(data, host: host, port: port, isProxiedReply: false)
             }
-            self.receiveDirectLoop(conn: conn, key: key, host: host, port: port)
+            self.receiveDirectLoop(conn: conn, key: key, host: host, port: port, routeLabel: routeLabel)
         }
     }
 
@@ -562,7 +718,6 @@ final class UDPFlowSession {
     }
 
     private func socks5SendGreeting(ctrl: Network.NWConnection, username: String, password: String) {
-        // VER=5, NMETHODS=1, METHOD=0x02 (Username/Password)
         let greeting = Data([0x05, 0x01, 0x02])
         ctrl.send(content: greeting, completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { self?.close(with: err); return }
@@ -597,7 +752,6 @@ final class UDPFlowSession {
     }
 
     private func socks5SendUDPAssociate(ctrl: Network.NWConnection) {
-        // VER=5, CMD=3 (UDP ASSOCIATE), RSV=0, ATYP=1 (IPv4 0.0.0.0:0)
         let req = Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         ctrl.send(content: req, completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { self?.close(with: err); return }
@@ -707,8 +861,8 @@ final class UDPFlowSession {
 
             if let data, let (host, port, payload) = Self.parseSocks5UDPPacket(data) {
                 self.touchActivity()
-                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveRouteID, routeName: self.effectiveRouteLabel, uploadBytes: 0, downloadBytes: Int64(payload.count))
-                self.writeDatagramToApp(payload, host: host, port: port)
+                TrafficTracker.shared.add(bundleId: self.bundleId, routeID: self.effectiveProxiedRouteID, routeName: self.effectiveProxiedRouteLabel, uploadBytes: 0, downloadBytes: Int64(payload.count))
+                self.writeDatagramToApp(payload, host: host, port: port, isProxiedReply: true)
             }
             self.receiveSocks5UDPLoop(relay: relay)
         }

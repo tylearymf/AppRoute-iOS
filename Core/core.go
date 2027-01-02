@@ -1,9 +1,11 @@
 package approutecore
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -23,19 +25,39 @@ var (
 
 // Start boots an embedded sing-box core with strict iOS NetworkExtension memory limits.
 func Start(configJSON string) error {
+	return startWithConfigBytes([]byte(configJSON))
+}
+
+// StartFromFile reads a pre-built minimal sing-box JSON template directly from disk in Go,
+// replaces secretPlaceholder with secretValue, and boots sing-box without copying the config
+// string across the Swift/CGo bridge.
+func StartFromFile(configPath string, secretPlaceholder string, secretValue string) error {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("read sing-box config file failed: %w", err)
+	}
+	if secretPlaceholder != "" && secretValue != "" {
+		raw = bytes.ReplaceAll(raw, []byte(secretPlaceholder), []byte(secretValue))
+	}
+	return startWithConfigBytes(raw)
+}
+
+func startWithConfigBytes(configBytes []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Enforce memory ceiling well below iOS 50MB NetworkExtension Jetsam limit.
-	debug.SetMemoryLimit(30 * 1024 * 1024)
-	debug.SetGCPercent(20)
+	// Enforce memory ceiling well below iOS 50MB NetworkExtension Jetsam limit,
+	// leaving headroom for Swift, Network.framework, and uTLS native allocations.
+	debug.SetMemoryLimit(22 * 1024 * 1024)
+	debug.SetGCPercent(15)
 
 	stopLocked()
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	ctx := box.Context(baseCtx, include.InboundRegistry(), include.OutboundRegistry(), include.EndpointRegistry())
 
-	options, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(configJSON))
+	options, err := singjson.UnmarshalExtendedContext[option.Options](ctx, configBytes)
+	configBytes = nil
 	if err != nil {
 		cancel()
 		return fmt.Errorf("parse sing-box config failed: %w", err)
@@ -45,6 +67,7 @@ func Start(configJSON string) error {
 		Context: ctx,
 		Options: options,
 	})
+	options = option.Options{}
 	if err != nil {
 		cancel()
 		return fmt.Errorf("init sing-box failed: %w", err)
@@ -58,6 +81,8 @@ func Start(configJSON string) error {
 
 	instance = b
 	cancelFn = cancel
+	runtime.GC()
+	debug.FreeOSMemory()
 	return nil
 }
 
@@ -78,6 +103,7 @@ func stopLocked() {
 		cancelFn()
 		cancelFn = nil
 	}
+	ResetDNSTransports()
 	runtime.GC()
 	debug.FreeOSMemory()
 }

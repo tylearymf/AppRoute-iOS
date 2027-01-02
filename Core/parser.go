@@ -20,6 +20,7 @@ type ParsedNode struct {
 	ProtocolType string `json:"protocolType"`
 	Host         string `json:"host"`
 	Port         int    `json:"port"`
+	UDPDisabled  bool   `json:"udpDisabled,omitempty"`
 	OutboundJSON string `json:"outboundJSON"`
 }
 
@@ -201,6 +202,41 @@ func mapVal(m map[string]any, key string) map[string]any {
 	return nil
 }
 
+func sliceStrVal(m map[string]any, key string) []string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch t := v.(type) {
+	case []string:
+		var out []string
+		for _, s := range t {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, item := range t {
+			if s := strings.TrimSpace(fmt.Sprintf("%v", item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(t, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 	ptype := strings.ToLower(strVal(p, "type"))
 	name := strVal(p, "name")
@@ -322,6 +358,13 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 		return ParsedNode{}, false
 	}
 
+	udpDisabled := false
+	if rawUDP, exists := p["udp"]; exists && rawUDP != nil {
+		if !boolVal(p, "udp") {
+			udpDisabled = true
+		}
+	}
+
 	b, err := json.Marshal(ob)
 	if err != nil {
 		return ParsedNode{}, false
@@ -331,6 +374,7 @@ func clashProxyToNode(p map[string]any) (ParsedNode, bool) {
 		ProtocolType: protoLabel,
 		Host:         server,
 		Port:         port,
+		UDPDisabled:  udpDisabled,
 		OutboundJSON: string(b),
 	}, true
 }
@@ -342,6 +386,9 @@ func buildClashTLS(p map[string]any, enabled bool) map[string]any {
 	}
 	if sni := strVal(p, "servername", "sni"); sni != "" {
 		tls["server_name"] = sni
+	}
+	if alpn := sliceStrVal(p, "alpn"); len(alpn) > 0 {
+		tls["alpn"] = alpn
 	}
 	if fp := strVal(p, "client-fingerprint"); fp != "" {
 		tls["utls"] = map[string]any{
@@ -517,6 +564,17 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 	if sni != "" {
 		tls["server_name"] = sni
 	}
+	if alpnRaw := q.Get("alpn"); alpnRaw != "" {
+		var alpn []string
+		for _, part := range strings.Split(alpnRaw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				alpn = append(alpn, p)
+			}
+		}
+		if len(alpn) > 0 {
+			tls["alpn"] = alpn
+		}
+	}
 	if fp := q.Get("fp"); fp != "" {
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 	}
@@ -558,6 +616,17 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 	}
 	if sni := q.Get("sni"); sni != "" {
 		tls["server_name"] = sni
+	}
+	if alpnRaw := q.Get("alpn"); alpnRaw != "" {
+		var alpn []string
+		for _, part := range strings.Split(alpnRaw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				alpn = append(alpn, p)
+			}
+		}
+		if len(alpn) > 0 {
+			tls["alpn"] = alpn
+		}
 	}
 	ob := map[string]any{
 		"type":        "hysteria2",
