@@ -115,11 +115,87 @@ public enum AppRouteConstants {
     public static let runtimeConfigFileName = "approute_runtime.json"
     public static let runtimeSingBoxFileName = "approute_singbox.json"
     public static let logFileName = "approute_logs.json"
+    public static let diagnosticEventFileName = "approute_events.json"
+    public static let extensionHeartbeatFileName = "approute_ext_heartbeat.json"
     public static let trafficUsageFileName = "approute_traffic_usage.json"
     public static let compiledRulesFileName = "approute_rules.json"
     public static let directNodeId = "DIRECT"
     public static let singBoxSecretPlaceholder = "__APPROUTE_SESSION_SECRET__"
     public static let defaultLocalSocksPort: UInt16 = 10808
+    public static let maxFlowLogCount = 250
+    public static let maxDiagnosticEventCount = 400
+
+    public static var currentProcessSource: String {
+        Bundle.main.bundleURL.pathExtension == "appex" ? "EXT" : "APP"
+    }
+
+    public static let marketingVersion: String = {
+        infoString("CFBundleShortVersionString", fallback: "0.1")
+    }()
+
+    public static let buildNumber: String = {
+        infoString("CFBundleVersion", fallback: "1")
+    }()
+
+    public static let buildRevision: String = {
+        infoString("AppRouteBuildRevision", fallback: "")
+    }()
+
+    public static let buildTime: String = {
+        infoString("AppRouteBuildTime", fallback: "")
+    }()
+
+    public static let versionDisplayString: String = {
+        if !buildRevision.isEmpty {
+            return "v\(marketingVersion) (\(buildNumber)) · \(buildRevision)"
+        }
+        return "v\(marketingVersion) (\(buildNumber))"
+    }()
+
+    public static let embeddedExtensionVersionDisplayString: String = {
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            return versionDisplayString
+        }
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL else { return "-" }
+        let infoURL = plugInsURL
+            .appendingPathComponent("AppRouteProxy.appex")
+            .appendingPathComponent("Info.plist")
+        guard let plist = NSDictionary(contentsOf: infoURL) else { return "-" }
+        let ver = (plist["CFBundleShortVersionString"] as? String) ?? marketingVersion
+        let bld = (plist["CFBundleVersion"] as? String) ?? buildNumber
+        let rev = ((plist["AppRouteBuildRevision"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rev.isEmpty && !rev.hasPrefix("$(") {
+            return "v\(ver) (\(bld)) · \(rev)"
+        }
+        return "v\(ver) (\(bld))"
+    }()
+
+    /// Masks private tokens/paths in subscription URLs for safe diagnostic logging and file export.
+    public static func redactURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "-" }
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme,
+              let host = comps.host else {
+            return trimmed.count > 18 ? String(trimmed.prefix(18)) + "***" : "***"
+        }
+        let portPart = comps.port.map { ":\($0)" } ?? ""
+        let cleanPath = comps.path
+        let maskedPath: String
+        if cleanPath.isEmpty || cleanPath == "/" {
+            maskedPath = cleanPath
+        } else if cleanPath.count <= 10 {
+            maskedPath = String(cleanPath.prefix(4)) + "***"
+        } else {
+            maskedPath = String(cleanPath.prefix(9)) + "***"
+        }
+        let queryHint = (comps.query?.isEmpty == false) ? "?***" : ""
+        return "\(scheme)://\(host)\(portPart)\(maskedPath)\(queryHint)"
+    }
+
+    public static func formatMegabytes(_ bytes: UInt64) -> String {
+        String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+    }
 }
 
 public enum RouteMode: String, Codable, CaseIterable, Identifiable {
@@ -327,6 +403,7 @@ public struct SubscriptionSource: Codable, Identifiable, Hashable {
     public var url: String
     public var autoUpdate: Bool
     public var userInfo: SubscriptionUserInfo?
+    public var statusLine: String?
     public var lastUpdatedAt: Date?
     public var lastNodeCount: Int
     public var lastFilteredCount: Int
@@ -339,6 +416,7 @@ public struct SubscriptionSource: Codable, Identifiable, Hashable {
         url: String,
         autoUpdate: Bool = true,
         userInfo: SubscriptionUserInfo? = nil,
+        statusLine: String? = nil,
         lastUpdatedAt: Date? = nil,
         lastNodeCount: Int = 0,
         lastFilteredCount: Int = 0,
@@ -350,6 +428,7 @@ public struct SubscriptionSource: Codable, Identifiable, Hashable {
         self.url = url
         self.autoUpdate = autoUpdate
         self.userInfo = userInfo
+        self.statusLine = statusLine
         self.lastUpdatedAt = lastUpdatedAt
         self.lastNodeCount = lastNodeCount
         self.lastFilteredCount = lastFilteredCount
@@ -358,7 +437,7 @@ public struct SubscriptionSource: Codable, Identifiable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, url, autoUpdate, userInfo, lastUpdatedAt, lastNodeCount
+        case id, name, url, autoUpdate, userInfo, statusLine, lastUpdatedAt, lastNodeCount
         case lastFilteredCount, lastDuplicateCount, lastError
     }
 
@@ -369,6 +448,7 @@ public struct SubscriptionSource: Codable, Identifiable, Hashable {
         url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
         autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
         userInfo = try c.decodeIfPresent(SubscriptionUserInfo.self, forKey: .userInfo)
+        statusLine = try c.decodeIfPresent(String.self, forKey: .statusLine)
         lastUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdatedAt)
         lastNodeCount = try c.decodeIfPresent(Int.self, forKey: .lastNodeCount) ?? 0
         lastFilteredCount = try c.decodeIfPresent(Int.self, forKey: .lastFilteredCount) ?? 0
@@ -383,22 +463,28 @@ public struct SubscriptionImportResult {
     public var sourceName: String
     public var replaceExisting: Bool
     public var userInfo: SubscriptionUserInfo?
+    public var statusLine: String?
     public var rawCount: Int
     public var filteredInfoCount: Int
     public var duplicateCount: Int
+    public var fetchMethodSummary: String?
 
     public init(
         nodes: [ProxyNode], sourceURL: String?, sourceName: String, replaceExisting: Bool,
-        userInfo: SubscriptionUserInfo?, rawCount: Int, filteredInfoCount: Int, duplicateCount: Int
+        userInfo: SubscriptionUserInfo?, statusLine: String? = nil,
+        rawCount: Int, filteredInfoCount: Int, duplicateCount: Int,
+        fetchMethodSummary: String? = nil
     ) {
         self.nodes = nodes
         self.sourceURL = sourceURL
         self.sourceName = sourceName
         self.replaceExisting = replaceExisting
         self.userInfo = userInfo
+        self.statusLine = statusLine
         self.rawCount = rawCount
         self.filteredInfoCount = filteredInfoCount
         self.duplicateCount = duplicateCount
+        self.fetchMethodSummary = fetchMethodSummary
     }
 }
 
@@ -700,6 +786,106 @@ public struct AppRouteConfig: Codable {
         )
         return (runtime, singBoxJSON)
     }
+
+    /// Removes orphaned `"历史导入节点"` (whose `subscriptionSourceId` no longer exists in `subscriptionSources`)
+    /// and pre-multi-subscription untagged duplicate nodes (`subscriptionSourceId == nil && outboundJSON != nil`
+    /// that duplicate an active subscription node), remapping any existing rule or default references seamlessly.
+    public mutating func cleanupLegacyAndDuplicateNodes() -> (removedCount: Int, remappedCount: Int) {
+        let validSourceIDs = Set(subscriptionSources.map(\.id))
+        let activeSubNodes = nodes.filter { node in
+            guard let sid = node.subscriptionSourceId else { return false }
+            return validSourceIDs.contains(sid)
+        }
+
+        func endpointKey(_ node: ProxyNode) -> String {
+            "\(node.protocolType.uppercased())|\(node.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(node.port)"
+        }
+        func nameKey(_ node: ProxyNode) -> String {
+            node.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        var activeByEndpoint: [String: String] = [:]
+        var activeByName: [String: String] = [:]
+        for node in activeSubNodes {
+            let ep = endpointKey(node)
+            if activeByEndpoint[ep] == nil { activeByEndpoint[ep] = node.id }
+            let nm = nameKey(node)
+            if !nm.isEmpty && activeByName[nm] == nil { activeByName[nm] = node.id }
+        }
+
+        var kept: [ProxyNode] = []
+        var seenIDs = Set<String>()
+        var seenStandaloneKeys = Set<String>()
+        var remap: [String: String] = [:]
+        var removedCount = 0
+
+        for node in nodes {
+            if let sid = node.subscriptionSourceId {
+                if validSourceIDs.contains(sid) {
+                    if !seenIDs.contains(node.id) {
+                        seenIDs.insert(node.id)
+                        kept.append(node)
+                    } else {
+                        removedCount += 1
+                    }
+                } else {
+                    // Orphaned subscriptionSourceId ("历史导入节点") -> purge and remap if matching active node exists
+                    removedCount += 1
+                    if let replacement = activeByEndpoint[endpointKey(node)] ?? activeByName[nameKey(node)] {
+                        remap[node.id] = replacement
+                    }
+                }
+            } else if node.outboundJSON != nil {
+                // Untagged URI/legacy imported node: remove if it duplicates an active subscription node
+                if let replacement = activeByEndpoint[endpointKey(node)] ?? activeByName[nameKey(node)] {
+                    removedCount += 1
+                    remap[node.id] = replacement
+                } else {
+                    let standaloneKey = "\(endpointKey(node))|\(nameKey(node))"
+                    if !seenIDs.contains(node.id) && !seenStandaloneKeys.contains(standaloneKey) {
+                        seenIDs.insert(node.id)
+                        seenStandaloneKeys.insert(standaloneKey)
+                        kept.append(node)
+                    } else {
+                        removedCount += 1
+                    }
+                }
+            } else {
+                // Manual SOCKS5/HTTP or scanned local VPN port node -> always keep
+                if !seenIDs.contains(node.id) {
+                    seenIDs.insert(node.id)
+                    kept.append(node)
+                } else {
+                    removedCount += 1
+                }
+            }
+        }
+
+        guard removedCount > 0 else { return (0, 0) }
+        nodes = kept
+
+        var remappedCount = 0
+        if let mappedDefault = remap[defaultNodeId], seenIDs.contains(mappedDefault) {
+            defaultNodeId = mappedDefault
+            remappedCount += 1
+        } else if defaultNodeId != AppRouteConstants.directNodeId && !seenIDs.contains(defaultNodeId) {
+            defaultNodeId = AppRouteConstants.directNodeId
+            defaultRouteMode = .direct
+        }
+
+        for idx in rules.indices {
+            let tid = rules[idx].targetNodeId
+            if let mapped = remap[tid], seenIDs.contains(mapped) {
+                rules[idx].targetNodeId = mapped
+                remappedCount += 1
+            } else if tid != AppRouteConstants.directNodeId && !seenIDs.contains(tid) {
+                rules[idx].targetNodeId = AppRouteConstants.directNodeId
+                rules[idx].routeMode = .direct
+            }
+        }
+
+        return (removedCount, remappedCount)
+    }
 }
 
 public struct RuntimeProxyNode: Codable, Identifiable, Hashable {
@@ -831,6 +1017,79 @@ public struct FlowLogEntry: Codable, Identifiable {
         self.destination = destination
         self.routedVia = routedVia
         self.status = status
+    }
+}
+
+public struct DiagnosticEvent: Codable, Identifiable {
+    public var id: String
+    public var timestamp: Date
+    public var source: String   // "APP" or "EXT"
+    public var level: String    // "INFO", "WARN", "ERROR"
+    public var category: String // "LIFECYCLE", "CORE", "MEMORY", "SUBSCRIPTION", "RULES", "DNS", "NETWORK", "CONFIG"
+    public var message: String
+
+    public init(
+        source: String = AppRouteConstants.currentProcessSource,
+        level: String = "INFO",
+        category: String,
+        message: String,
+        timestamp: Date = Date()
+    ) {
+        self.id = UUID().uuidString
+        self.timestamp = timestamp
+        self.source = source
+        self.level = level
+        self.category = category
+        self.message = message
+    }
+}
+
+public struct ExtensionHeartbeat: Codable, Equatable {
+    public var pid: Int32
+    public var version: String
+    public var bootAt: Date
+    public var updatedAt: Date
+    public var cleanExit: Bool
+    public var stopReasonCode: Int?
+    public var stopReasonText: String?
+    public var footprintBytes: UInt64
+    public var peakFootprintBytes: UInt64
+    public var availableBytes: UInt64
+    public var activeTCPCount: Int
+    public var activeUDPCount: Int
+    public var coreStartCount: Int
+    public var lastReloadReason: String
+
+    public init(
+        pid: Int32,
+        version: String,
+        bootAt: Date,
+        updatedAt: Date = Date(),
+        cleanExit: Bool = false,
+        stopReasonCode: Int? = nil,
+        stopReasonText: String? = nil,
+        footprintBytes: UInt64 = 0,
+        peakFootprintBytes: UInt64 = 0,
+        availableBytes: UInt64 = 0,
+        activeTCPCount: Int = 0,
+        activeUDPCount: Int = 0,
+        coreStartCount: Int = 0,
+        lastReloadReason: String = "init"
+    ) {
+        self.pid = pid
+        self.version = version
+        self.bootAt = bootAt
+        self.updatedAt = updatedAt
+        self.cleanExit = cleanExit
+        self.stopReasonCode = stopReasonCode
+        self.stopReasonText = stopReasonText
+        self.footprintBytes = footprintBytes
+        self.peakFootprintBytes = peakFootprintBytes
+        self.availableBytes = availableBytes
+        self.activeTCPCount = activeTCPCount
+        self.activeUDPCount = activeUDPCount
+        self.coreStartCount = coreStartCount
+        self.lastReloadReason = lastReloadReason
     }
 }
 
@@ -990,6 +1249,8 @@ public final class AppRouteStore {
                 AppRouteConstants.runtimeConfigFileName,
                 AppRouteConstants.runtimeSingBoxFileName,
                 AppRouteConstants.logFileName,
+                AppRouteConstants.diagnosticEventFileName,
+                AppRouteConstants.extensionHeartbeatFileName,
                 AppRouteConstants.trafficUsageFileName,
                 AppRouteConstants.compiledRulesFileName,
                 // Legacy cache file from versions that tracked observed tunnel apps.
@@ -1028,7 +1289,7 @@ public final class AppRouteStore {
         return logs
     }
 
-    public func appendLog(_ entry: FlowLogEntry, maxCount: Int = 80) {
+    public func appendLog(_ entry: FlowLogEntry, maxCount: Int = AppRouteConstants.maxFlowLogCount) {
         logBufferLock.lock()
         pendingLogs.append(entry)
         pendingFlushWork?.cancel()
@@ -1041,7 +1302,7 @@ public final class AppRouteStore {
     }
 
     /// Non-blocking log enqueue for high-frequency connection paths; flushes debounced on a background queue.
-    public func enqueueLog(_ entry: FlowLogEntry, maxCount: Int = 80) {
+    public func enqueueLog(_ entry: FlowLogEntry, maxCount: Int = AppRouteConstants.maxFlowLogCount) {
         logBufferLock.lock()
         pendingLogs.append(entry)
         if pendingLogs.count > maxCount {
@@ -1057,7 +1318,7 @@ public final class AppRouteStore {
         logBufferLock.unlock()
     }
 
-    public func flushLogs(maxCount: Int = 80) {
+    public func flushLogs(maxCount: Int = AppRouteConstants.maxFlowLogCount) {
         logBufferLock.lock()
         pendingFlushWork?.cancel()
         pendingFlushWork = nil
@@ -1185,5 +1446,237 @@ public final class AppRouteStore {
         try? FileManager.default.removeItem(at: url)
         let cfg = loadConfigUnlocked()
         _ = writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
+    }
+
+    // MARK: - Structured Diagnostic Events & Extension Heartbeat
+
+    public func loadDiagnosticEvents() -> [DiagnosticEvent] {
+        ioLock.lock(); defer { ioLock.unlock() }
+        return loadDiagnosticEventsUnlocked()
+    }
+
+    private func loadDiagnosticEventsUnlocked() -> [DiagnosticEvent] {
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.diagnosticEventFileName),
+              let data = try? Data(contentsOf: url),
+              let events = try? decoder.decode([DiagnosticEvent].self, from: data) else {
+            return []
+        }
+        return events
+    }
+
+    public func appendDiagnosticEvent(
+        level: String = "INFO",
+        category: String,
+        message: String,
+        source: String? = nil,
+        maxCount: Int = AppRouteConstants.maxDiagnosticEventCount
+    ) {
+        let entry = DiagnosticEvent(
+            source: source ?? AppRouteConstants.currentProcessSource,
+            level: level,
+            category: category,
+            message: message
+        )
+        logFlushQueue.async { [weak self] in
+            self?.writeDiagnosticEventSync(entry, maxCount: maxCount)
+        }
+    }
+
+    public func appendDiagnosticEventSync(
+        level: String = "INFO",
+        category: String,
+        message: String,
+        source: String? = nil,
+        maxCount: Int = AppRouteConstants.maxDiagnosticEventCount
+    ) {
+        let entry = DiagnosticEvent(
+            source: source ?? AppRouteConstants.currentProcessSource,
+            level: level,
+            category: category,
+            message: message
+        )
+        writeDiagnosticEventSync(entry, maxCount: maxCount)
+    }
+
+    private func writeDiagnosticEventSync(_ entry: DiagnosticEvent, maxCount: Int) {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.diagnosticEventFileName) else { return }
+        var events = loadDiagnosticEventsUnlocked()
+        events.insert(entry, at: 0)
+        if events.count > maxCount {
+            events = Array(events.prefix(maxCount))
+        }
+        if let data = try? encoder.encode(events) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func clearDiagnosticEvents() {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.diagnosticEventFileName) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public func loadExtensionHeartbeat() -> ExtensionHeartbeat? {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.extensionHeartbeatFileName),
+              let data = try? Data(contentsOf: url),
+              let hb = try? decoder.decode(ExtensionHeartbeat.self, from: data) else {
+            return nil
+        }
+        return hb
+    }
+
+    public func saveExtensionHeartbeat(_ heartbeat: ExtensionHeartbeat) {
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let url = containerURL()?.appendingPathComponent(AppRouteConstants.extensionHeartbeatFileName),
+              let data = try? encoder.encode(heartbeat) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static let exportTimestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return df
+    }()
+
+    private static let exportFileTimestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        return df
+    }()
+
+    /// Exports a full sanitized plain-text diagnostic report to a temporary file suitable for AirDrop / WeChat / Files share.
+    public func exportDiagnosticReportFile(
+        vpnStatusSummary: String,
+        systemOnDemandEnabled: Bool,
+        appexPresent: Bool,
+        appexBundleId: String,
+        mdmProviderId: String,
+        mdmBoundApps: [String],
+        lastDisconnectError: String
+    ) -> URL? {
+        flushLogs()
+        let cfg = loadConfig()
+        let runtime = loadRuntimeConfig()
+        let heartbeat = loadExtensionHeartbeat()
+        let events = loadDiagnosticEvents()
+        let flows = loadLogs()
+        let appGroupOK = isAppGroupAccessible()
+        let now = Date()
+
+        let appFootprint = AppRouteConstants.formatMegabytes(AppRoutePhysFootprintBytes())
+        let appAvail = AppRouteConstants.formatMegabytes(AppRouteAvailableMemoryBytes())
+
+        var lines: [String] = []
+        lines.append("============================================================")
+        lines.append("AppRoute iOS 诊断日志报告 (已自动脱敏节点密钥与订阅 Token)")
+        lines.append("导出时间 (UTC+8): \(Self.exportTimestampFormatter.string(from: now))")
+        lines.append("============================================================")
+        lines.append("")
+        lines.append("[1] 版本与环境摘要")
+        lines.append("- 主程序版本: \(AppRouteConstants.versionDisplayString)")
+        lines.append("- 构建时间: \(AppRouteConstants.buildTime.isEmpty ? "-" : AppRouteConstants.buildTime)")
+        lines.append("- 内嵌扩展版本 (.appex): \(AppRouteConstants.embeddedExtensionVersionDisplayString)")
+        lines.append("- iOS 系统版本: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        lines.append("- 主程序内存: 驻留 \(appFootprint), 剩余可用 \(appAvail)")
+        lines.append("- 主 Bundle ID: \(Bundle.main.bundleIdentifier ?? "-")")
+        lines.append("- 扩展 Bundle ID: \(appexBundleId) (存在: \(appexPresent ? "是" : "否"))")
+        lines.append("- App Group: \(AppRouteConstants.appGroupId) (可读写: \(appGroupOK ? "是" : "否"))")
+        lines.append("- 最近配置写入错误: \(lastConfigWriteError() ?? "无")")
+        lines.append("- MDM Provider ID: \(mdmProviderId)")
+        lines.append("- VPN 状态: \(vpnStatusSummary) | On-Demand: \(systemOnDemandEnabled ? "开启" : "关闭")")
+        lines.append("- 系统最近断开错误: \(lastDisconnectError)")
+        lines.append("- MDM 绑定应用 (\(mdmBoundApps.count)): \(mdmBoundApps.isEmpty ? "无" : mdmBoundApps.joined(separator: ", "))")
+        lines.append("")
+
+        lines.append("[2] 扩展进程心跳与内存记录")
+        if let hb = heartbeat {
+            lines.append("- 扩展进程 PID: \(hb.pid)")
+            lines.append("- 扩展运行版本: \(hb.version)")
+            let versionMatch = (hb.version == AppRouteConstants.embeddedExtensionVersionDisplayString)
+            lines.append("- 扩展版本是否与当前安装包一致: \(versionMatch ? "一致 (YES)" : "不一致 (NO - 系统可能仍驻留旧版扩展进程)")")
+            lines.append("- 最近启动时间: \(Self.exportTimestampFormatter.string(from: hb.bootAt))")
+            lines.append("- 最近心跳时间: \(Self.exportTimestampFormatter.string(from: hb.updatedAt))")
+            lines.append("- 退出状态: \(hb.cleanExit ? "正常停止 (\(hb.stopReasonText ?? "code=\(hb.stopReasonCode ?? -1)"))" : "运行中或上次非正常终止")")
+            lines.append("- 扩展内存: 当前驻留 \(AppRouteConstants.formatMegabytes(hb.footprintBytes)), 峰值驻留 \(AppRouteConstants.formatMegabytes(hb.peakFootprintBytes)), 剩余可用预算 \(AppRouteConstants.formatMegabytes(hb.availableBytes))")
+            lines.append("- 活跃连接: TCP \(hb.activeTCPCount) / UDP \(hb.activeUDPCount)")
+            lines.append("- 核心累计启动次数(本进程): \(hb.coreStartCount) | 最近加载原因: \(hb.lastReloadReason)")
+        } else {
+            lines.append("- 尚无扩展心跳记录（扩展尚未被唤醒或刚清空缓存）")
+        }
+        lines.append("")
+
+        lines.append("[3] 当前分流与多订阅配置摘要 (已脱敏)")
+        lines.append("- 总开关: \(cfg.isEnabled ? "开启" : "关闭") | 拦截 UDP 443: \(cfg.rejectQUIC443 ? "开启" : "关闭")")
+        let defaultNodeLabel = cfg.nodes.first(where: { $0.id == cfg.defaultNodeId }).map { "\($0.name) [\($0.protocolType)]" } ?? cfg.defaultNodeId
+        lines.append("- 默认回退策略: \(cfg.defaultRouteMode.rawValue) -> \(defaultNodeLabel)")
+        lines.append("- 规则集: \(cfg.ruleProfileName) (直连 \(cfg.ruleDirectCount) / 代理 \(cfg.ruleProxyCount) / 拦截 \(cfg.ruleRejectCount), GeoIP-CN: \(cfg.ruleHasGeoIPCN))")
+        if let ruleURL = cfg.ruleSourceURL, !ruleURL.isEmpty {
+            lines.append("- 规则集来源: \(AppRouteConstants.redactURL(ruleURL))")
+        }
+        lines.append("- 节点统计: 主 App 存储总计 \(cfg.nodes.count) 个 | 扩展精简运行时仅加载 \(runtime.activeNodes.count) 个活跃节点")
+        for active in runtime.activeNodes {
+            lines.append("  * 活跃出站: [\(active.id)] \(active.name) (\(active.protocolType), port=\(active.port), udpDisabled=\(active.udpDisabled))")
+        }
+        lines.append("- 订阅来源 (\(cfg.subscriptionSources.count)):")
+        if cfg.subscriptionSources.isEmpty {
+            lines.append("  * 无订阅记录")
+        } else {
+            for src in cfg.subscriptionSources {
+                let count = cfg.nodes.filter { $0.subscriptionSourceId == src.id }.count
+                let updated = src.lastUpdatedAt.map { Self.exportTimestampFormatter.string(from: $0) } ?? "未更新"
+                let errText = src.lastError ?? "正常"
+                lines.append("  * [\(src.name)] 节点=\(count) | URL=\(AppRouteConstants.redactURL(src.url)) | 更新=\(updated) | 状态=\(errText)")
+            }
+        }
+        let orphanCount = cfg.nodes.filter {
+            guard let sid = $0.subscriptionSourceId else { return false }
+            return !cfg.subscriptionSources.contains(where: { $0.id == sid })
+        }.count
+        let manualCount = cfg.nodes.filter { $0.subscriptionSourceId == nil }.count
+        lines.append("- 手动/本机/单链接节点数: \(manualCount) | 残留孤儿节点数: \(orphanCount)")
+        lines.append("- 应用独立分流规则 (\(cfg.rules.count)):")
+        for r in cfg.rules {
+            let nName = cfg.nodes.first(where: { $0.id == r.targetNodeId }).map { "\($0.name) [\($0.protocolType)]" } ?? r.targetNodeId
+            lines.append("  * \(r.bundleId) (\(r.displayName)): enabled=\(r.enabled), mode=\(r.routeMode.rawValue), target=\(nName)")
+        }
+        lines.append("")
+
+        lines.append("[4] 关键诊断事件日志 (共 \(events.count) 条, 最新在前)")
+        if events.isEmpty {
+            lines.append("(暂无记录)")
+        } else {
+            for ev in events {
+                let ts = Self.exportTimestampFormatter.string(from: ev.timestamp)
+                lines.append("\(ts) [\(ev.source)] [\(ev.level)] [\(ev.category)] \(ev.message)")
+            }
+        }
+        lines.append("")
+
+        lines.append("[5] 流量与连接拦截日志 (共 \(flows.count) 条, 最新在前)")
+        if flows.isEmpty {
+            lines.append("(暂无记录)")
+        } else {
+            for fl in flows {
+                let ts = Self.exportTimestampFormatter.string(from: fl.timestamp)
+                lines.append("\(ts) | \(fl.bundleId) | \(fl.destination) | via=\(fl.routedVia) | \(fl.status)")
+            }
+        }
+        lines.append("")
+
+        let content = lines.joined(separator: "\n")
+        let fileName = "AppRoute-Logs-\(Self.exportFileTimestampFormatter.string(from: now)).txt"
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try content.write(to: outURL, atomically: true, encoding: .utf8)
+            return outURL
+        } catch {
+            return nil
+        }
     }
 }

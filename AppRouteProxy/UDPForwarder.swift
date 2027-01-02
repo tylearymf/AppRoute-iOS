@@ -484,6 +484,11 @@ final class UDPFlowSession {
         AppRouteStore.shared.enqueueLog(
             FlowLogEntry(bundleId: bundleId, destination: target, routedVia: routeLabel, status: "UDP无回包(已熔断切TCP, 发\(sent)收0)")
         )
+        AppRouteStore.shared.appendDiagnosticEvent(
+            level: "WARN",
+            category: "NETWORK",
+            message: "UDP无回包已触发节点 10 分钟熔断降级 TCP: [\(bundleId)] -> \(target) via \(routeLabel) (发\(sent)收0)"
+        )
     }
 
     private static let dnsLogLock = NSLock()
@@ -573,8 +578,14 @@ final class UDPFlowSession {
                 if shouldLogFail { self.lastDNSFailureLogAt = now }
                 self.lock.unlock()
                 if shouldLogFail {
+                    let errDesc = err?.localizedDescription ?? "empty reply"
                     AppRouteStore.shared.enqueueLog(
                         FlowLogEntry(bundleId: self.bundleId, destination: "DNS DoH失败回退直连(\(host))", routedVia: "DNS", status: "UDP")
+                    )
+                    AppRouteStore.shared.appendDiagnosticEvent(
+                        level: "WARN",
+                        category: "DNS",
+                        message: "DoH 查询失败已回退直连 UDP [\(self.bundleId)] (\(host)): \(errDesc)"
                     )
                 }
                 self.sendDirectUDP(host: host, port: port, payload: payload, routeLabel: "DIRECT")

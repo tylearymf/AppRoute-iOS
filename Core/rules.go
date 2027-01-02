@@ -912,9 +912,17 @@ func makeSuffixMap(list []string) map[string]struct{} {
 
 func initCNIPTables() {
 	cnIPOnce.Do(func() {
-		lines := strings.Split(embeddedCNIPv4, "\n")
-		ranges := make([]ipv4Range, 0, len(lines))
-		for _, l := range lines {
+		ranges := make([]ipv4Range, 0, 7600)
+		rest := embeddedCNIPv4
+		for rest != "" {
+			var l string
+			if nl := strings.IndexByte(rest, '\n'); nl != -1 {
+				l = rest[:nl]
+				rest = rest[nl+1:]
+			} else {
+				l = rest
+				rest = ""
+			}
 			l = strings.TrimSpace(l)
 			if l == "" || strings.HasPrefix(l, "#") {
 				continue
@@ -1208,6 +1216,11 @@ func clearDomainRouteCache() {
 	domainRouteCacheMu.Lock()
 	domainRouteCache = make(map[string]routeCacheEntry)
 	domainRouteCacheMu.Unlock()
+}
+
+// TrimRouteCaches shrinks the runtime domain decision cache under memory pressure.
+func TrimRouteCaches() {
+	clearDomainRouteCache()
 }
 
 func lookupDomainRouteCache(host string) (string, bool) {

@@ -1,5 +1,7 @@
 #import "AppRouteBridge.h"
 #import <objc/runtime.h>
+#import <mach/mach.h>
+#import <os/proc.h>
 
 static id ARE_SafeKVC(id obj, NSString *key) {
     if (!obj || ![obj isKindOfClass:[NSObject class]]) return nil;
@@ -250,4 +252,21 @@ NSString *AppRouteRuntimeDiagnostics(NSArray *managers) {
             [descIDs componentsJoinedByString:@", "]];
     }
     return lines.length ? lines : @"无管理器实例";
+}
+
+uint64_t AppRouteAvailableMemoryBytes(void) {
+    if (@available(iOS 13.0, *)) {
+        return (uint64_t)os_proc_available_memory();
+    }
+    return 0;
+}
+
+uint64_t AppRoutePhysFootprintBytes(void) {
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count);
+    if (kr == KERN_SUCCESS) {
+        return (uint64_t)vmInfo.phys_footprint;
+    }
+    return 0;
 }

@@ -280,3 +280,64 @@ func TestMinimalRuntimeSingBoxTemplateUnmarshalsCleanly(t *testing.T) {
 		t.Fatalf("sing-box rejected minimal runtime template: %v", err)
 	}
 }
+
+func TestShadowrocketSubscriptionFormatsAndMetadata(t *testing.T) {
+	// 1. Raw '%' in fragment + Trojan semicolon plugin + Shadowrocket obfs=websocket + Shadowrocket Base64 VLESS + CDN shared entry
+	b64VlessCred := base64.RawURLEncoding.EncodeToString([]byte("auto:22222222-2222-2222-2222-222222222222@vless.example.com:443"))
+	rawLines := strings.Join([]string{
+		"STATUS=🚀↑:1.5GB,↓:12.4GB,TOT:100GB💡Expires:2027-12-31",
+		"REMARKS=TrojanFlare主力",
+		"trojan://pass123@cdn.trojanflare.one:443?peer=hk1.trojanflare.one&plugin=obfs-local;obfs=websocket;obfs-host=hk1.trojanflare.one;obfs-uri=/ws#%E9%A6%99%E6%B8%AF%2001%20|%20%E8%B4%9F%E8%BD%BD%2023%",
+		"trojan://pass123@cdn.trojanflare.one:443?peer=us1.trojanflare.one&obfs=websocket&obfsParam=us1.trojanflare.one&path=/us#美国 01 | 负载 15%",
+		"trojan://pass123@cdn.trojanflare.one:443?peer=us1.trojanflare.one&obfs=websocket&obfsParam=us1.trojanflare.one&path=/us#美国 01 重复别名",
+		"vless://" + b64VlessCred + "?remarks=日本%20Reality%2050%&tls=1&peer=www.microsoft.com&pbk=testPublicKey123&sid=01ab&xtls=2",
+		"trojan://0000@127.0.0.1:443#剩余流量：86.1 GB",
+	}, "\n")
+	encodedSub := base64.StdEncoding.EncodeToString([]byte(rawLines))
+
+	reportJSON, err := AnalyzeSubscription(encodedSub)
+	if err != nil {
+		t.Fatalf("AnalyzeSubscription failed: %v", err)
+	}
+	var report SubscriptionAnalysis
+	if err := json.Unmarshal([]byte(reportJSON), &report); err != nil {
+		t.Fatalf("unmarshal SubscriptionAnalysis failed: %v", err)
+	}
+	if report.SuggestedName != "TrojanFlare主力" {
+		t.Fatalf("expected SuggestedName=TrojanFlare主力, got %q", report.SuggestedName)
+	}
+	if !strings.Contains(report.StatusLine, "TOT:100GB") {
+		t.Fatalf("expected StatusLine to be extracted, got %q", report.StatusLine)
+	}
+	// 3 distinct functional nodes kept (HK + US on same CDN host:443 must BOTH be kept; duplicate US collapsed; traffic info filtered)
+	if report.KeptCount != 3 || report.DuplicateCount != 1 || report.FilteredInfoCount != 1 {
+		t.Fatalf("unexpected counts: kept=%d dup=%d filtered=%d (%+v)", report.KeptCount, report.DuplicateCount, report.FilteredInfoCount, report)
+	}
+	if report.Nodes[0].Name != "香港 01 | 负载 23%" {
+		t.Fatalf("expected raw %% remark preserved, got %q", report.Nodes[0].Name)
+	}
+	var hkOb map[string]any
+	if err := json.Unmarshal([]byte(report.Nodes[0].OutboundJSON), &hkOb); err != nil {
+		t.Fatalf("unmarshal HK outbound failed: %v", err)
+	}
+	hkTr, _ := hkOb["transport"].(map[string]any)
+	if hkTr["type"] != "ws" || hkTr["path"] != "/ws" {
+		t.Fatalf("expected semicolon plugin ws transport, got %#v", hkOb["transport"])
+	}
+
+	if report.Nodes[2].Name != "日本 Reality 50%" {
+		t.Fatalf("expected remarks query with raw %% preserved, got %q", report.Nodes[2].Name)
+	}
+	var jpOb map[string]any
+	if err := json.Unmarshal([]byte(report.Nodes[2].OutboundJSON), &jpOb); err != nil {
+		t.Fatalf("unmarshal JP outbound failed: %v", err)
+	}
+	if jpOb["flow"] != "xtls-rprx-vision" {
+		t.Fatalf("expected xtls=2 -> xtls-rprx-vision, got %#v", jpOb["flow"])
+	}
+	jpTLS, _ := jpOb["tls"].(map[string]any)
+	jpReality, _ := jpTLS["reality"].(map[string]any)
+	if jpReality["enabled"] != true || jpReality["public_key"] != "testPublicKey123" {
+		t.Fatalf("expected Shadowrocket pbk to enable reality, got %#v", jpTLS)
+	}
+}

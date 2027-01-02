@@ -52,7 +52,9 @@ func ParseSubscription(raw string) (string, error) {
 		}
 		for _, line := range strings.Split(uriText, "\n") {
 			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
+			if line == "" || strings.HasPrefix(line, "#") ||
+				strings.HasPrefix(strings.ToUpper(line), "STATUS=") ||
+				strings.HasPrefix(strings.ToUpper(line), "REMARKS=") {
 				continue
 			}
 			if n, ok := parseSingleURI(line); ok {
@@ -62,7 +64,11 @@ func ParseSubscription(raw string) (string, error) {
 	}
 
 	if len(nodes) == 0 {
-		return "[]", fmt.Errorf("未能识别任何有效节点（支持 Clash YAML / VLESS / Trojan / SS / VMess / Hysteria2）")
+		lowerTrimmed := strings.ToLower(trimmed)
+		if strings.Contains(lowerTrimmed, "<!doctype html") || strings.Contains(lowerTrimmed, "<html") {
+			return "[]", fmt.Errorf("订阅地址返回了网页内容而非节点列表（可能被防火墙/Cloudflare 拦截或链接已失效）")
+		}
+		return "[]", fmt.Errorf("未能识别任何有效节点（支持 Clash YAML / Shadowrocket Base64 / VLESS / Trojan / SS / VMess / Hysteria2）")
 	}
 
 	// Ensure unique IDs and tags
@@ -443,6 +449,105 @@ func buildClashTransport(p map[string]any) map[string]any {
 
 // MARK: - Share URI Parser
 
+// safePercentDecode decodes valid %XX byte sequences while preserving literal '%' characters
+// (such as "#香港 01 | 负载 23%") that would cause net/url.Parse or PathUnescape to fail.
+func safePercentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	if unescaped, err := url.PathUnescape(s); err == nil {
+		return unescaped
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHexChar(s[i+1])
+			lo, ok2 := fromHexChar(s[i+2])
+			if ok1 && ok2 {
+				out = append(out, (hi<<4)|lo)
+				i += 2
+				continue
+			}
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
+}
+
+func fromHexChar(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func splitURIFragment(raw string) (withoutFrag string, remark string) {
+	idx := strings.IndexByte(raw, '#')
+	if idx == -1 {
+		return raw, ""
+	}
+	return raw[:idx], strings.TrimSpace(safePercentDecode(raw[idx+1:]))
+}
+
+// parseRawQueryPermissive parses '&'-separated query parameters without rejecting ';' inside
+// values (e.g. Shadowrocket/SIP002 plugin=obfs-local;obfs=websocket;obfs-host=...;obfs-uri=/ws),
+// which Go 1.17+ url.ParseQuery otherwise drops.
+func parseRawQueryPermissive(rawQuery string) url.Values {
+	vals := make(url.Values)
+	for rawQuery != "" {
+		var part string
+		if amp := strings.IndexByte(rawQuery, '&'); amp != -1 {
+			part = rawQuery[:amp]
+			rawQuery = rawQuery[amp+1:]
+		} else {
+			part = rawQuery
+			rawQuery = ""
+		}
+		if part == "" {
+			continue
+		}
+		k := part
+		v := ""
+		if eq := strings.IndexByte(part, '='); eq != -1 {
+			k = part[:eq]
+			v = part[eq+1:]
+		}
+		if uk, err := url.QueryUnescape(k); err == nil {
+			k = uk
+		} else {
+			k = safePercentDecode(k)
+		}
+		if uv, err := url.QueryUnescape(v); err == nil {
+			v = uv
+		} else {
+			v = safePercentDecode(v)
+		}
+		vals[k] = append(vals[k], v)
+	}
+	return vals
+}
+
+func remarkFromQueryOrFragment(q url.Values, frag string) string {
+	if frag != "" {
+		return frag
+	}
+	if q != nil {
+		if r := strings.TrimSpace(q.Get("remarks")); r != "" {
+			return r
+		}
+		if r := strings.TrimSpace(q.Get("remark")); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
 func parseSingleURI(line string) (ParsedNode, bool) {
 	lower := strings.ToLower(line)
 	switch {
@@ -466,7 +571,32 @@ func parseSingleURI(line string) (ParsedNode, bool) {
 }
 
 func parseVLESSURI(raw string) (ParsedNode, bool) {
-	u, err := url.Parse(raw)
+	withoutFrag, fragName := splitURIFragment(raw)
+	body := withoutFrag[len("vless://"):]
+	mainPart := body
+	rawQuery := ""
+	if qIdx := strings.IndexByte(body, '?'); qIdx != -1 {
+		mainPart = body[:qIdx]
+		rawQuery = body[qIdx+1:]
+	}
+
+	// Support Shadowrocket Base64 VLESS format: vless://<base64([auto:]uuid@host:port)>?remarks=...&tls=1...
+	if !strings.Contains(mainPart, "@") {
+		if dec, ok := tryBase64Decode(mainPart); ok && strings.Contains(dec, "@") {
+			dec = strings.TrimSpace(dec)
+			if at := strings.LastIndex(dec, "@"); at != -1 {
+				authPart := dec[:at]
+				hostPortPart := dec[at+1:]
+				if colon := strings.LastIndex(authPart, ":"); colon != -1 {
+					authPart = authPart[colon+1:]
+				}
+				mainPart = authPart + "@" + hostPortPart
+			}
+		}
+	}
+
+	rebuilt := "vless://" + mainPart
+	u, err := url.Parse(rebuilt)
 	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
@@ -474,21 +604,35 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 	if port <= 0 {
 		port = 443
 	}
-	q := u.Query()
-	name := u.Fragment
+	q := parseRawQueryPermissive(rawQuery)
+	name := remarkFromQueryOrFragment(q, fragName)
 	if name == "" {
 		name = fmt.Sprintf("VLESS %s:%d", u.Hostname(), port)
+	}
+	uuid := u.User.Username()
+	if p, hasColon := u.User.Password(); hasColon && p != "" {
+		// In case undecoded "auto:uuid@host:port" was passed directly without base64
+		uuid = p
 	}
 	ob := map[string]any{
 		"type":        "vless",
 		"server":      u.Hostname(),
 		"server_port": port,
-		"uuid":        u.User.Username(),
+		"uuid":        uuid,
 	}
-	if flow := q.Get("flow"); flow != "" {
+	flow := q.Get("flow")
+	if flow == "" && q.Get("xtls") == "2" {
+		flow = "xtls-rprx-vision"
+	}
+	if flow != "" {
 		ob["flow"] = flow
 	}
 	sec := strings.ToLower(q.Get("security"))
+	if q.Get("pbk") != "" {
+		sec = "reality"
+	} else if sec == "" && (q.Get("tls") == "1" || strings.EqualFold(q.Get("tls"), "true") || q.Get("xtls") != "") {
+		sec = "tls"
+	}
 	if sec == "tls" || sec == "reality" {
 		tls := map[string]any{
 			"enabled":  true,
@@ -497,6 +641,9 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 		sni := q.Get("sni")
 		if sni == "" {
 			sni = q.Get("peer")
+		}
+		if sni == "" {
+			sni = q.Get("obfsParam")
 		}
 		if sni != "" {
 			tls["server_name"] = sni
@@ -540,7 +687,14 @@ func parseVLESSURI(raw string) (ParsedNode, bool) {
 }
 
 func parseTrojanURI(raw string) (ParsedNode, bool) {
-	u, err := url.Parse(raw)
+	withoutFrag, fragName := splitURIFragment(raw)
+	q := url.Values{}
+	parseTarget := withoutFrag
+	if qIdx := strings.IndexByte(withoutFrag, '?'); qIdx != -1 {
+		q = parseRawQueryPermissive(withoutFrag[qIdx+1:])
+		parseTarget = withoutFrag[:qIdx]
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
@@ -548,8 +702,11 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 	if port <= 0 {
 		port = 443
 	}
-	q := u.Query()
-	name := u.Fragment
+	pass := u.User.Username()
+	if p, ok := u.User.Password(); ok && p != "" {
+		pass = pass + ":" + p
+	}
+	name := remarkFromQueryOrFragment(q, fragName)
 	if name == "" {
 		name = fmt.Sprintf("Trojan %s:%d", u.Hostname(), port)
 	}
@@ -582,7 +739,7 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 		"type":        "trojan",
 		"server":      u.Hostname(),
 		"server_port": port,
-		"password":    u.User.Username(),
+		"password":    pass,
 		"tls":         tls,
 	}
 	if tr := buildURITransport(q); tr != nil {
@@ -593,7 +750,14 @@ func parseTrojanURI(raw string) (ParsedNode, bool) {
 }
 
 func parseHy2URI(raw string) (ParsedNode, bool) {
-	u, err := url.Parse(raw)
+	withoutFrag, fragName := splitURIFragment(raw)
+	q := url.Values{}
+	parseTarget := withoutFrag
+	if qIdx := strings.IndexByte(withoutFrag, '?'); qIdx != -1 {
+		q = parseRawQueryPermissive(withoutFrag[qIdx+1:])
+		parseTarget = withoutFrag[:qIdx]
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
 		return ParsedNode{}, false
 	}
@@ -601,8 +765,7 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 	if port <= 0 {
 		port = 443
 	}
-	q := u.Query()
-	name := u.Fragment
+	name := remarkFromQueryOrFragment(q, fragName)
 	if name == "" {
 		name = fmt.Sprintf("HY2 %s:%d", u.Hostname(), port)
 	}
@@ -614,7 +777,11 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 		"enabled":  true,
 		"insecure": q.Get("insecure") == "1" || q.Get("allowInsecure") == "1",
 	}
-	if sni := q.Get("sni"); sni != "" {
+	sni := q.Get("sni")
+	if sni == "" {
+		sni = q.Get("peer")
+	}
+	if sni != "" {
 		tls["server_name"] = sni
 	}
 	if alpnRaw := q.Get("alpn"); alpnRaw != "" {
@@ -636,9 +803,13 @@ func parseHy2URI(raw string) (ParsedNode, bool) {
 		"tls":         tls,
 	}
 	if obfs := q.Get("obfs"); obfs != "" && !strings.EqualFold(obfs, "none") {
+		obfsPass := q.Get("obfs-password")
+		if obfsPass == "" {
+			obfsPass = q.Get("obfsParam")
+		}
 		ob["obfs"] = map[string]any{
 			"type":     obfs,
-			"password": q.Get("obfs-password"),
+			"password": obfsPass,
 		}
 	}
 	b, _ := json.Marshal(ob)
@@ -656,16 +827,15 @@ func parseSSURIDepth(raw string, depth int) (ParsedNode, bool) {
 	body := raw[len("ss://"):]
 	name := ""
 	if idx := strings.Index(body, "#"); idx != -1 {
-		if unescaped, err := url.PathUnescape(body[idx+1:]); err == nil {
-			name = unescaped
-		} else {
-			name = body[idx+1:]
-		}
+		name = safePercentDecode(body[idx+1:])
 		body = body[:idx]
 	}
+	var ssQuery url.Values
 	if idx := strings.Index(body, "?"); idx != -1 {
+		ssQuery = parseRawQueryPermissive(body[idx+1:])
 		body = body[:idx]
 	}
+	name = remarkFromQueryOrFragment(ssQuery, name)
 
 	var method, password, host string
 	var port int
@@ -715,11 +885,7 @@ func parseVMessURI(raw string) (ParsedNode, bool) {
 	body := raw[len("vmess://"):]
 	fragName := ""
 	if idx := strings.Index(body, "#"); idx != -1 {
-		if unescaped, err := url.PathUnescape(body[idx+1:]); err == nil {
-			fragName = unescaped
-		} else {
-			fragName = body[idx+1:]
-		}
+		fragName = safePercentDecode(body[idx+1:])
 		body = body[:idx]
 	}
 
@@ -728,7 +894,7 @@ func parseVMessURI(raw string) (ParsedNode, bool) {
 	mainPart := body
 	if qIdx := strings.Index(body, "?"); qIdx != -1 {
 		mainPart = body[:qIdx]
-		q, _ = url.ParseQuery(body[qIdx+1:])
+		q = parseRawQueryPermissive(body[qIdx+1:])
 	}
 
 	// Format A: V2RayN Base64 JSON (vmess://base64({"add":...,"port":...,"id":...}))
@@ -905,7 +1071,14 @@ func parseShadowrocketVMess(authHostPort string, q url.Values, fragName string) 
 }
 
 func parseSocksURI(raw string) (ParsedNode, bool) {
-	u, err := url.Parse(raw)
+	withoutFrag, fragName := splitURIFragment(raw)
+	q := url.Values{}
+	parseTarget := withoutFrag
+	if qIdx := strings.IndexByte(withoutFrag, '?'); qIdx != -1 {
+		q = parseRawQueryPermissive(withoutFrag[qIdx+1:])
+		parseTarget = withoutFrag[:qIdx]
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil || u.Hostname() == "" {
 		return ParsedNode{}, false
 	}
@@ -913,7 +1086,7 @@ func parseSocksURI(raw string) (ParsedNode, bool) {
 	if port <= 0 {
 		port = 1080
 	}
-	name := u.Fragment
+	name := remarkFromQueryOrFragment(q, fragName)
 	if name == "" {
 		name = fmt.Sprintf("SOCKS5 %s:%d", u.Hostname(), port)
 	}
@@ -934,9 +1107,27 @@ func parseSocksURI(raw string) (ParsedNode, bool) {
 }
 
 func parseHTTPURI(raw string) (ParsedNode, bool) {
-	u, err := url.Parse(raw)
+	withoutFrag, fragName := splitURIFragment(raw)
+	q := url.Values{}
+	parseTarget := withoutFrag
+	if qIdx := strings.IndexByte(withoutFrag, '?'); qIdx != -1 {
+		q = parseRawQueryPermissive(withoutFrag[qIdx+1:])
+		parseTarget = withoutFrag[:qIdx]
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil || u.Hostname() == "" {
 		return ParsedNode{}, false
+	}
+	// Reject web subscription URLs (e.g. https://example.com/api/v1/client/subscribe?token=...)
+	// so pasting a subscription link in batch-text mode never creates a bogus HTTP proxy node.
+	if u.Path != "" && u.Path != "/" {
+		return ParsedNode{}, false
+	}
+	for k := range q {
+		kl := strings.ToLower(k)
+		if kl != "remarks" && kl != "remark" && kl != "tls" && kl != "sni" && kl != "peer" && kl != "insecure" && kl != "allowinsecure" {
+			return ParsedNode{}, false
+		}
 	}
 	port, _ := strconv.Atoi(u.Port())
 	if port <= 0 {
@@ -946,7 +1137,7 @@ func parseHTTPURI(raw string) (ParsedNode, bool) {
 			port = 8080
 		}
 	}
-	name := u.Fragment
+	name := remarkFromQueryOrFragment(q, fragName)
 	if name == "" {
 		name = fmt.Sprintf("HTTP %s:%d", u.Hostname(), port)
 	}
@@ -968,22 +1159,105 @@ func parseHTTPURI(raw string) (ParsedNode, bool) {
 	return ParsedNode{Name: name, ProtocolType: "HTTP", Host: u.Hostname(), Port: port, OutboundJSON: string(b)}, true
 }
 
+func extractWSObfsHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &m); err == nil {
+			if h := strVal(m, "Host", "host"); h != "" {
+				return h
+			}
+		}
+	}
+	return trimmed
+}
+
 func buildURITransport(q url.Values) map[string]any {
-	t := strings.ToLower(q.Get("type"))
+	if q == nil {
+		return nil
+	}
+	t := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	obfs := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
+	path := strings.TrimSpace(q.Get("path"))
+	host := strings.TrimSpace(q.Get("host"))
+	if host == "" {
+		host = extractWSObfsHost(q.Get("obfsParam"))
+	}
+	serviceName := strings.TrimSpace(q.Get("serviceName"))
+
+	// Parse Shadowrocket / Trojan-Go plugin=obfs-local;obfs=websocket;obfs-host=...;obfs-uri=/ws
+	if plugin := strings.TrimSpace(q.Get("plugin")); plugin != "" {
+		for _, seg := range strings.Split(plugin, ";") {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			k := seg
+			v := ""
+			if eq := strings.IndexByte(seg, '='); eq != -1 {
+				k = strings.ToLower(strings.TrimSpace(seg[:eq]))
+				v = strings.TrimSpace(seg[eq+1:])
+			}
+			switch k {
+			case "obfs", "mode":
+				if t == "" && obfs == "" {
+					obfs = strings.ToLower(v)
+				}
+			case "obfs-host", "host":
+				if host == "" {
+					host = v
+				}
+			case "obfs-uri", "path":
+				if path == "" {
+					path = v
+				}
+			}
+		}
+	}
+
+	if t == "" {
+		switch obfs {
+		case "websocket", "ws":
+			t = "ws"
+		case "grpc":
+			t = "grpc"
+		case "httpupgrade":
+			t = "httpupgrade"
+		}
+	}
+
 	switch t {
-	case "ws":
+	case "ws", "websocket":
 		tr := map[string]any{"type": "ws"}
-		if path := q.Get("path"); path != "" {
+		if path != "" {
 			tr["path"] = path
 		}
-		if host := q.Get("host"); host != "" {
+		if host != "" {
 			tr["headers"] = map[string]any{"Host": host}
+		}
+		return tr
+	case "httpupgrade":
+		tr := map[string]any{"type": "httpupgrade"}
+		if path != "" {
+			tr["path"] = path
+		}
+		if host != "" {
+			tr["host"] = host
 		}
 		return tr
 	case "grpc":
 		tr := map[string]any{"type": "grpc"}
-		if sn := q.Get("serviceName"); sn != "" {
-			tr["service_name"] = sn
+		if serviceName == "" {
+			serviceName = path
+		}
+		if serviceName == "" {
+			serviceName = strings.TrimSpace(q.Get("obfsParam"))
+		}
+		if serviceName != "" {
+			tr["service_name"] = serviceName
 		}
 		return tr
 	default:

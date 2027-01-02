@@ -264,33 +264,44 @@ struct SubscriptionHealthSection: View {
     let onToggleSourceAuto: (SubscriptionSource, Bool) -> Void
     let onRefresh: (SubscriptionSource) -> Void
     let onRefreshAll: () -> Void
-    let onDelete: (SubscriptionSource, Bool) -> Void
+    let onEdit: (SubscriptionSource) -> Void
+    let onDelete: (SubscriptionSource) -> Void
     let onAdd: () -> Void
 
     @State private var pendingRemoval: SubscriptionSource?
-    @State private var removeWithNodes = false
     @State private var showRemoveAlert = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             GlassSectionHeader(
-                "订阅健康",
-                subtitle: sources.isEmpty ? "支持多个订阅独立更新，互不影响" : "\(sources.count) 个订阅来源 · 用量与到期监控",
+                "多订阅管理",
+                subtitle: sources.isEmpty ? "支持添加多个机场订阅并存，独立刷新互不覆盖" : "已添加 \(sources.count) 个订阅来源 · 独立更新互不影响",
                 icon: "link.badge.plus"
             ) {
-                Menu {
-                    Button { onRefreshAll() } label: {
-                        Label("立即更新全部", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(sources.isEmpty || !refreshingIDs.isEmpty)
+                HStack(spacing: 10) {
                     Button { onAdd() } label: {
-                        Label("添加订阅来源", systemImage: "plus")
+                        Label("添加订阅", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(GlassTheme.accent)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                    .buttonStyle(.plain)
+
+                    if !sources.isEmpty {
+                        Menu {
+                            Button { onRefreshAll() } label: {
+                                Label("立即更新全部订阅", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(!refreshingIDs.isEmpty)
+                            Button { onAdd() } label: {
+                                Label("新增另一个订阅", systemImage: "plus")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                        }
+                    }
                 }
             }
 
@@ -301,7 +312,7 @@ struct SubscriptionHealthSection: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动更新订阅").font(.subheadline.weight(.medium))
-                        Text("App 回到前台时，检查超过 24 小时未刷新的来源")
+                        Text("App 回到前台时，自动刷新超过 24 小时未更新的订阅来源")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -311,14 +322,14 @@ struct SubscriptionHealthSection: View {
             if sources.isEmpty {
                 GlassCard {
                     VStack(spacing: 10) {
-                        Text("还没有订阅来源记录")
+                        Text("还没有添加订阅来源")
                             .font(.subheadline.weight(.medium))
-                        Text("通过「导入订阅」添加 http(s) 订阅后，会自动记录套餐流量、到期时间与节点变化。")
+                        Text("支持同时添加多个 http(s) 订阅链接（兼容 Shadowrocket / Clash YAML / Base64），自动识别套餐流量、到期时间与重复节点。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Button("添加订阅来源", action: onAdd)
-                            .glassButton(prominent: false)
+                        Button("添加第一个订阅", action: onAdd)
+                            .glassButton(prominent: true)
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -328,29 +339,40 @@ struct SubscriptionHealthSection: View {
                 }
             }
         }
-        .alert("移除订阅来源？", isPresented: $showRemoveAlert) {
+        .alert("删除该订阅来源？", isPresented: $showRemoveAlert) {
             Button("取消", role: .cancel) { pendingRemoval = nil }
-            Button(removeWithNodes ? "同时删除节点" : "仅移除来源记录", role: .destructive) {
-                if let source = pendingRemoval { onDelete(source, removeWithNodes) }
+            Button("删除订阅及所属节点", role: .destructive) {
+                if let source = pendingRemoval { onDelete(source) }
                 pendingRemoval = nil
             }
         } message: {
             if let source = pendingRemoval {
-                Text(removeWithNodes
-                    ? "将移除「\(source.name)」及其 \(source.lastNodeCount) 个所属节点；引用这些节点的分流规则会回退直连。"
-                    : "仅移除「\(source.name)」的健康卡片与自动更新记录，保留现有节点。")
+                Text("将删除订阅「\(source.name)」及其所属的 \(source.lastNodeCount) 个节点，不影响其他订阅和手动添加的节点。引用这些节点的规则会回退为直连。")
             }
         }
     }
 
+    private func sourceHostLabel(_ urlString: String) -> String {
+        guard let url = URL(string: urlString), let host = url.host, !host.isEmpty else {
+            return ""
+        }
+        return host
+    }
+
     private func sourceCard(_ source: SubscriptionSource) -> some View {
-        GlassCard {
+        let hostText = sourceHostLabel(source.url)
+        return GlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(source.name).font(.subheadline.weight(.semibold))
-                        Text("\(source.lastNodeCount) 个节点 · \(lastUpdateLabel(source.lastUpdatedAt))")
+                        Text([
+                            "\(source.lastNodeCount) 个节点",
+                            hostText,
+                            lastUpdateLabel(source.lastUpdatedAt)
+                        ].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer()
                     if refreshingIDs.contains(source.id) {
@@ -361,21 +383,16 @@ struct SubscriptionHealthSection: View {
                     }
                     Menu {
                         Button { onRefresh(source) } label: {
-                            Label("立即刷新", systemImage: "arrow.clockwise")
+                            Label("立即刷新节点", systemImage: "arrow.clockwise")
+                        }
+                        Button { onEdit(source) } label: {
+                            Label("编辑名称 / 订阅地址", systemImage: "pencil")
                         }
                         Button(role: .destructive) {
                             pendingRemoval = source
-                            removeWithNodes = false
                             showRemoveAlert = true
                         } label: {
-                            Label("移除来源（保留节点）", systemImage: "minus.circle")
-                        }
-                        Button(role: .destructive) {
-                            pendingRemoval = source
-                            removeWithNodes = true
-                            showRemoveAlert = true
-                        } label: {
-                            Label("删除来源及所属节点", systemImage: "trash")
+                            Label("删除该订阅及所属节点", systemImage: "trash")
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -405,8 +422,13 @@ struct SubscriptionHealthSection: View {
                             expireLabel(info)
                         }
                     }
+                } else if let statusLine = source.statusLine, !statusLine.isEmpty {
+                    Text(statusLine)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("未读取到 subscription-userinfo：该机场可能未在响应头提供套餐用量。")
+                    Text("该订阅未返回流量统计头，节点分流与更新不受影响。")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -422,12 +444,18 @@ struct SubscriptionHealthSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     Button { onRefresh(source) } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.medium))
                     }
                     .disabled(refreshingIDs.contains(source.id))
+
+                    Button { onEdit(source) } label: {
+                        Label("编辑", systemImage: "pencil")
+                            .font(.caption.weight(.medium))
+                    }
+
                     Spacer()
                     Text("自动更新")
                         .font(.caption).foregroundStyle(.secondary)
@@ -509,16 +537,27 @@ struct SubscriptionAnalysisPayload: Codable {
     let rawCount: Int
     let filteredInfoCount: Int
     let duplicateCount: Int
+    let suggestedName: String?
+    let statusLine: String?
 }
 
 extension Array where Element == ProxyNode {
     func groupedForDisplay(sources: [SubscriptionSource], searchText: String) -> [NodeGroupSection] {
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !keyword.isEmpty { return [NodeGroupSection(id: "all", title: "搜索结果", nodes: self)] }
+        let validSourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.name) })
         var order: [String] = []
         var buckets: [String: [ProxyNode]] = [:]
         for node in self {
-            let key = node.subscriptionSourceId ?? "__manual__"
+            let key: String
+            if let sid = node.subscriptionSourceId, validSourceMap[sid] != nil {
+                key = sid
+            } else if node.subscriptionSourceId == nil {
+                key = "__manual__"
+            } else {
+                // Orphaned legacy nodes are purged automatically; skip displaying a separate "历史导入节点" group
+                continue
+            }
             if buckets[key] == nil { order.append(key) }
             buckets[key, default: []].append(node)
         }
@@ -530,7 +569,7 @@ extension Array where Element == ProxyNode {
             return ia < ib
         }
         return order.map { key in
-            let title = key == "__manual__" ? "手动添加 / 本机节点" : (sources.first(where: { $0.id == key })?.name ?? "历史导入节点")
+            let title = key == "__manual__" ? "手动添加 / 本机节点" : (validSourceMap[key] ?? "订阅节点")
             return NodeGroupSection(id: key, title: title, nodes: buckets[key] ?? [])
         }
     }

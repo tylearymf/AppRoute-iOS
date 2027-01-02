@@ -20,6 +20,10 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>AppRouteBuildRevision</key>
+    <string>$(APPROUTE_BUILD_REVISION)</string>
+    <key>AppRouteBuildTime</key>
+    <string>$(APPROUTE_BUILD_TIME)</string>
     <key>AppRouteMainBundleId</key>
     <string>$(APPROUTE_MAIN_BUNDLE_ID)</string>
     <key>AppRouteProxyBundleId</key>

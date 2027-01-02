@@ -48,7 +48,7 @@ var (
 	dnsTransMu sync.Mutex
 	dnsTrans   = make(map[string]*http.Transport)
 
-	dnsUpstreamSem = make(chan struct{}, 32)
+	dnsUpstreamSem = make(chan struct{}, 16)
 
 	ipDomainMu    sync.Mutex
 	ipDomainCache = make(map[netip.Addr]ipDomainItem)
@@ -72,12 +72,39 @@ func ResetDNSTransports() {
 	}
 }
 
+func ClearDNSCaches() {
+	dnsCacheMu.Lock()
+	dnsCache = make(map[string]dnsCacheItem)
+	dnsCacheMu.Unlock()
+
+	ipDomainMu.Lock()
+	if len(ipDomainCache) > 128 {
+		ipDomainCache = make(map[netip.Addr]ipDomainItem)
+	}
+	ipDomainMu.Unlock()
+
+	if domesticDoHTrans != nil {
+		domesticDoHTrans.CloseIdleConnections()
+	}
+	dnsTransMu.Lock()
+	transList := make([]*http.Transport, 0, len(dnsTrans))
+	for _, tr := range dnsTrans {
+		transList = append(transList, tr)
+	}
+	dnsTransMu.Unlock()
+	for _, tr := range transList {
+		tr.CloseIdleConnections()
+	}
+}
+
 func getDomesticDoHTransport() *http.Transport {
 	domesticDoHTransOnce.Do(func() {
 		domesticDoHTrans = &http.Transport{
 			DisableKeepAlives:     false,
+			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          4,
 			MaxIdleConnsPerHost:   2,
+			MaxConnsPerHost:       2,
 			IdleConnTimeout:       20 * time.Second,
 			TLSHandshakeTimeout:   2 * time.Second,
 			ResponseHeaderTimeout: 2 * time.Second,
@@ -529,9 +556,20 @@ func fetchProxyDNSWithFallback(dnsPacket []byte, username, password string, sock
 			"https://dns.google/dns-query",
 		}
 		ch := make(chan res, len(endpoints))
-		for _, ep := range endpoints {
+		for idx, ep := range endpoints {
 			endpoint := ep
+			delay := time.Duration(idx) * 250 * time.Millisecond
 			go func() {
+				if delay > 0 {
+					timer := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						ch <- res{nil, ctx.Err()}
+						return
+					case <-timer.C:
+					}
+				}
 				d, err := dohQueryCtx(ctx, endpoint, dnsPacket, transport)
 				ch <- res{d, err}
 			}()
@@ -565,8 +603,10 @@ func getDoHTransport(socksAddr, username, password string) *http.Transport {
 	}
 	t := &http.Transport{
 		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          4,
 		MaxIdleConnsPerHost:   2,
+		MaxConnsPerHost:       2,
 		IdleConnTimeout:       20 * time.Second,
 		TLSHandshakeTimeout:   2500 * time.Millisecond,
 		ResponseHeaderTimeout: 2500 * time.Millisecond,

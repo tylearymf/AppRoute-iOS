@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NetworkExtension
 import AppRouteCore
 
@@ -33,18 +34,31 @@ private enum LogFilter: String, CaseIterable, Identifiable {
     case all
     case proxy
     case direct
+    case events
 
     var id: String { rawValue }
 }
 
 private enum ActiveSheet: String, Identifiable {
     case importSub
+    case editSub
     case addNode
     case scanLocal
     case diagnostics
     case ruleConfig
+    case shareLogs
 
     var id: String { rawValue }
+}
+
+private struct DiagnosticShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 private enum MDMAppFilter: String, CaseIterable, Identifiable {
@@ -78,6 +92,8 @@ struct ContentView: View {
 
     @State private var config: AppRouteConfig = AppRouteStore.shared.loadConfig()
     @State private var logs: [FlowLogEntry] = []
+    @State private var diagnosticEvents: [DiagnosticEvent] = []
+    @State private var extensionHeartbeat: ExtensionHeartbeat?
     @State private var latencies: [String: Int] = [:]
     @State private var isTestingLatency = false
     @State private var trafficUsage: [TrafficUsageRecord] = []
@@ -87,10 +103,14 @@ struct ContentView: View {
     @State private var autoRefreshAttemptedIDs: Set<String> = []
     @State private var pendingSubscriptionResult: SubscriptionImportResult?
     @State private var showSubscriptionAnomalyAlert = false
+    @State private var editingSubscription: SubscriptionSource?
+    @State private var exportedLogFileURL: URL?
+    @State private var didLogAppLaunch = false
 
     // Navigation & local UI state
     @State private var selectedTab: MainTab = .overview
     @State private var nodeSearch = ""
+    @State private var selectedNodeSourceFilter = "__all__"
     @State private var logFilter: LogFilter = .all
 
     // Self-check states
@@ -131,10 +151,58 @@ struct ContentView: View {
         }
     }
 
+    private var connectedTunnelSession: NETunnelProviderSession? {
+        guard config.isEnabled,
+              let manager = mdmManagers.first,
+              manager.connection.status == .connected,
+              let session = manager.connection as? NETunnelProviderSession else {
+            return nil
+        }
+        return session
+    }
+
+    private var preferredActiveProxyNodeID: String? {
+        if config.defaultRouteMode != .direct,
+           config.defaultNodeId != AppRouteConstants.directNodeId,
+           config.nodes.contains(where: { $0.id == config.defaultNodeId }) {
+            return config.defaultNodeId
+        }
+        if let ruleNode = config.rules.first(where: {
+            $0.enabled && $0.routeMode != .direct && $0.targetNodeId != AppRouteConstants.directNodeId
+        })?.targetNodeId {
+            return ruleNode
+        }
+        return ProxyNode.preferredDefault(from: config.nodes)?.id
+    }
+
+    private var effectiveNodeSourceFilter: String {
+        if selectedNodeSourceFilter == "__all__" || selectedNodeSourceFilter == "__manual__" {
+            return selectedNodeSourceFilter
+        }
+        if config.subscriptionSources.contains(where: { $0.id == selectedNodeSourceFilter }) {
+            return selectedNodeSourceFilter
+        }
+        return "__all__"
+    }
+
     private var filteredNodes: [ProxyNode] {
+        let validSourceIDs = Set(config.subscriptionSources.map(\.id))
+        let sourceFiltered = config.nodes.filter { node in
+            if let sid = node.subscriptionSourceId, !validSourceIDs.contains(sid) {
+                return false
+            }
+            switch effectiveNodeSourceFilter {
+            case "__all__":
+                return true
+            case "__manual__":
+                return node.subscriptionSourceId == nil
+            default:
+                return node.subscriptionSourceId == effectiveNodeSourceFilter
+            }
+        }
         let keyword = nodeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !keyword.isEmpty else { return config.nodes }
-        return config.nodes.filter {
+        guard !keyword.isEmpty else { return sourceFiltered }
+        return sourceFiltered.filter {
             $0.name.lowercased().contains(keyword) ||
             $0.protocolType.lowercased().contains(keyword) ||
             $0.host.lowercased().contains(keyword)
@@ -144,14 +212,14 @@ struct ContentView: View {
     private var filteredLogs: [FlowLogEntry] {
         let filtered: [FlowLogEntry]
         switch logFilter {
-        case .all:
+        case .all, .events:
             filtered = logs
         case .proxy:
             filtered = logs.filter { isProxyRoute($0.routedVia) }
         case .direct:
             filtered = logs.filter { !isProxyRoute($0.routedVia) }
         }
-        return Array(filtered.prefix(80))
+        return Array(filtered.prefix(AppRouteConstants.maxFlowLogCount))
     }
 
     private var proxyLogCount: Int {
@@ -207,13 +275,25 @@ struct ContentView: View {
             .sheet(item: $activeSheet) { sheet in
                 switch sheet {
                 case .importSub:
-                    ImportSubscriptionSheet(initialURL: "", initialSources: sourcesForDisplay) { result in
+                    ImportSubscriptionSheet(
+                        initialURL: "",
+                        initialSources: sourcesForDisplay,
+                        tunnelSession: connectedTunnelSession,
+                        preferredProxyNodeID: preferredActiveProxyNodeID
+                    ) { result in
                         applySubscriptionImport(result)
                         selectedTab = .nodes
+                    }
+                case .editSub:
+                    if let source = editingSubscription {
+                        EditSubscriptionSheet(source: source) { newName, newURL, refreshNow in
+                            updateSubscriptionSource(source, newName: newName, newURL: newURL, refreshNow: refreshNow)
+                        }
                     }
                 case .addNode:
                     AddNodeSheet { newNode in
                         config.nodes.append(newNode)
+                        AppRouteStore.shared.appendDiagnosticEvent(level: "INFO", category: "CONFIG", message: "手动添加代理节点: \(newNode.name) (\(newNode.protocolType) \(newNode.host):\(newNode.port))")
                         persistAndNotify(changedBundleId: nil, quiet: true)
                         selectedTab = .nodes
                         showToast("已添加节点 \(newNode.name)")
@@ -229,6 +309,7 @@ struct ContentView: View {
                                 config.defaultRouteMode = .global
                             }
                         }
+                        AppRouteStore.shared.appendDiagnosticEvent(level: "INFO", category: "CONFIG", message: "添加本机/局域网代理端口节点: \(node.name), default=\(setAsDefault)")
                         persistAndNotify(changedBundleId: nil, quiet: true)
                         selectedTab = .nodes
                         showToast(setAsDefault ? "已添加并设为默认回退节点" : "已添加本机 VPN 节点")
@@ -252,12 +333,22 @@ struct ContentView: View {
                         config.ruleProxyCount = proxyCount
                         config.ruleRejectCount = rejectCount
                         config.ruleHasGeoIPCN = hasGeoIPCN
+                        AppRouteStore.shared.appendDiagnosticEvent(
+                            level: failedRuleSets > 0 ? "WARN" : "INFO",
+                            category: "RULES",
+                            message: "更新分流规则集「\(name)」: 直连 \(directCount), 代理 \(proxyCount), 拦截 \(rejectCount), GeoIP-CN=\(hasGeoIPCN), 失败远程集=\(failedRuleSets)"
+                        )
                         persistAndNotify(changedBundleId: nil, quiet: true)
                         if failedRuleSets > 0 {
                             showToast("已更新规则：\(name)（\(failedRuleSets) 个远程 RULE-SET 拉取失败）")
                         } else {
                             showToast("已更新分流规则：\(name)")
                         }
+                    }
+                case .shareLogs:
+                    if let url = exportedLogFileURL {
+                        DiagnosticShareSheet(fileURL: url)
+                            .ignoresSafeArea()
                     }
                 }
             }
@@ -299,9 +390,10 @@ struct ContentView: View {
                     Text("AppRoute")
                         .font(.title.bold())
                 }
-                Text("应用分流管理")
-                    .font(.caption)
+                Text("应用分流管理 · \(AppRouteConstants.versionDisplayString)")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -531,9 +623,10 @@ struct ContentView: View {
                 HStack {
                     GlassPill(text: statusBadgeText, color: statusColor, icon: "circle.fill")
                     Spacer()
-                    Text("NEAppProxyProvider")
+                    Text(AppRouteConstants.versionDisplayString)
                         .font(.caption2.monospaced().weight(.medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 HStack(alignment: .center, spacing: 14) {
@@ -1258,11 +1351,40 @@ struct ContentView: View {
                 onRefresh: { source in refreshSubscription(source, manual: true) },
                 onRefreshAll: {
                     for source in config.subscriptionSources { refreshSubscription(source, manual: false) }
-                    showToast("已开始批量更新，异常下降的来源会被自动保护")
+                    showToast("已开始批量更新全部订阅，异常掉节点会自动保护")
                 },
-                onDelete: { source, removeNodes in removeSubscriptionSource(source, removeNodes: removeNodes) },
+                onEdit: { source in
+                    editingSubscription = source
+                    activeSheet = .editSub
+                },
+                onDelete: { source in removeSubscriptionSource(source) },
                 onAdd: { activeSheet = .importSub }
             )
+
+            if nodeSourceFilterOptions.count > 2 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(nodeSourceFilterOptions, id: \.id) { chip in
+                            let selected = effectiveNodeSourceFilter == chip.id
+                            Button {
+                                selectedNodeSourceFilter = chip.id
+                            } label: {
+                                Text("\(chip.title) (\(chip.count))")
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? Color.white : Color.primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        selected ? GlassTheme.accent : Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
 
             if config.nodes.isEmpty {
                 GlassCard {
@@ -1270,7 +1392,7 @@ struct ContentView: View {
                 }
             } else if filteredNodes.isEmpty {
                 GlassCard {
-                    GlassEmptyState(icon: "magnifyingglass", title: "没有匹配的节点", message: "换个关键词试试，或清空搜索条件。")
+                    GlassEmptyState(icon: "magnifyingglass", title: "没有匹配的节点", message: "换个关键词或切换上方订阅分类筛选试试。")
                 }
             } else {
                 ForEach(filteredNodes.groupedForDisplay(sources: config.subscriptionSources, searchText: nodeSearch)) { group in
@@ -1376,60 +1498,127 @@ struct ContentView: View {
         }
     }
 
+    private var nodeSourceFilterOptions: [(id: String, title: String, count: Int)] {
+        let validIDs = Set(config.subscriptionSources.map(\.id))
+        let totalValid = config.nodes.filter {
+            if let sid = $0.subscriptionSourceId { return validIDs.contains(sid) }
+            return true
+        }.count
+        var items: [(id: String, title: String, count: Int)] = [
+            ("__all__", "全部", totalValid)
+        ]
+        for source in config.subscriptionSources {
+            let c = config.nodes.filter { $0.subscriptionSourceId == source.id }.count
+            items.append((source.id, source.name, c))
+        }
+        let manualCount = config.nodes.filter { $0.subscriptionSourceId == nil }.count
+        if manualCount > 0 {
+            items.append(("__manual__", "手动 / 本机", manualCount))
+        }
+        return items
+    }
+
     // MARK: - Logs
 
     private var logsPage: some View {
         scrollPage {
-            pageTitle("实时日志", subtitle: "追踪 Bundle ID、目标地址与实际出站") {
-                if !logs.isEmpty {
-                    Button(role: .destructive) {
-                        AppRouteStore.shared.clearLogs()
-                        logs = []
-                        showToast("已清空拦截日志")
+            pageTitle("实时日志", subtitle: "支持一键导出完整脱敏诊断文件供排查") {
+                HStack(spacing: 8) {
+                    Button {
+                        exportAndShareDiagnosticLogs()
                     } label: {
-                        Image(systemName: "trash")
+                        Image(systemName: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(GlassTheme.accent)
                             .frame(width: 38, height: 38)
                             .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("清空日志")
+                    .accessibilityLabel("导出日志文件")
+
+                    if !logs.isEmpty || !diagnosticEvents.isEmpty {
+                        Button(role: .destructive) {
+                            AppRouteStore.shared.clearLogs()
+                            AppRouteStore.shared.clearDiagnosticEvents()
+                            logs = []
+                            diagnosticEvents = []
+                            showToast("已清空拦截与诊断事件日志")
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 38, height: 38)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空日志")
+                    }
                 }
             }
 
             HStack(spacing: 10) {
-                metricTile("全部记录", "\(logs.count)", "list.bullet", GlassTheme.accent)
+                metricTile("流量记录", "\(logs.count)", "list.bullet", GlassTheme.accent)
                 metricTile("代理转发", "\(proxyLogCount)", "arrow.up.forward.app", GlassTheme.accent)
-                metricTile("直连 / 系统", "\(max(0, logs.count - proxyLogCount))", "network", GlassTheme.accent)
+                metricTile("系统事件", "\(diagnosticEvents.count)", "doc.text.magnifyingglass", GlassTheme.accent)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    logs = AppRouteStore.shared.loadLogs()
+                    diagnosticEvents = AppRouteStore.shared.loadDiagnosticEvents()
+                    extensionHeartbeat = AppRouteStore.shared.loadExtensionHeartbeat()
+                    runSelfCheck()
+                    showToast("已同步最新日志与心跳")
+                } label: {
+                    Label("同步最新日志", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .glassButton(prominent: false, tint: GlassTheme.accent)
+
+                Button {
+                    exportAndShareDiagnosticLogs()
+                } label: {
+                    Label("导出日志文件", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .glassButton(prominent: true, tint: GlassTheme.accent)
             }
 
             GlassSegmentedControl(
                 options: [
-                    .init(value: LogFilter.all, title: "全部", icon: "line.3.horizontal"),
-                    .init(value: LogFilter.proxy, title: "代理", icon: "network"),
-                    .init(value: LogFilter.direct, title: "直连/系统", icon: "arrow.right")
+                    .init(value: LogFilter.all, title: "全部"),
+                    .init(value: LogFilter.proxy, title: "代理"),
+                    .init(value: LogFilter.direct, title: "直连/系统"),
+                    .init(value: LogFilter.events, title: "诊断事件")
                 ],
                 selection: $logFilter,
-                tint: GlassTheme.cyan
+                tint: GlassTheme.accent
             )
 
-            Button {
-                logs = AppRouteStore.shared.loadLogs()
-                runSelfCheck()
-                showToast("已同步最新拦截日志")
-            } label: {
-                Label("同步扩展最新日志", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .glassButton(prominent: false, tint: GlassTheme.cyan)
-
-            if filteredLogs.isEmpty {
+            if logFilter == .events {
+                if diagnosticEvents.isEmpty {
+                    GlassCard {
+                        GlassEmptyState(
+                            icon: "doc.text.magnifyingglass",
+                            title: "暂无关键诊断事件",
+                            message: "订阅拉取、核心启动原因、内存监控与网络异常会自动记录在这里，并包含在导出的日志文件中。",
+                            color: GlassTheme.accent
+                        )
+                    }
+                } else {
+                    ForEach(diagnosticEvents.prefix(120)) { ev in
+                        GlassCard(padding: 14) {
+                            diagnosticEventRow(ev)
+                        }
+                    }
+                }
+            } else if filteredLogs.isEmpty {
                 GlassCard {
                     GlassEmptyState(
                         icon: "waveform.path.ecg.rectangle",
                         title: logs.isEmpty ? "暂无拦截记录" : "当前筛选下暂无记录",
-                        message: logs.isEmpty ? "确认 MDM 与 Per-App VPN 配置后，打开被分流的 App 再切回前台。" : "切换到「全部」查看其他路由记录。",
+                        message: logs.isEmpty ? "确认 MDM 与 Per-App VPN 配置后，打开被分流的 App 再切回前台。" : "切换到「全部」或「诊断事件」查看其他记录。",
                         color: GlassTheme.cyan
                     )
                 }
@@ -1440,6 +1629,29 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func diagnosticEventRow(_ ev: DiagnosticEvent) -> some View {
+        let levelColor: Color = {
+            switch ev.level.uppercased() {
+            case "ERROR": return GlassTheme.coral
+            case "WARN": return .orange
+            default: return GlassTheme.accent
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                GlassPill(text: "\(ev.source) · \(ev.category)", color: levelColor)
+                Spacer()
+                Text(Self.timeFormatter.string(from: ev.timestamp))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+            Text(ev.message)
+                .font(.caption)
+                .foregroundStyle(ev.level == "ERROR" ? GlassTheme.coral : .primary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1494,6 +1706,34 @@ struct ContentView: View {
 
                         GlassCard {
                             VStack(spacing: 14) {
+                                diagnosticRow(label: "主程序版本", value: AppRouteConstants.versionDisplayString, isMono: true)
+                                if !AppRouteConstants.buildTime.isEmpty {
+                                    diagnosticRow(label: "构建时间 (UTC+8)", value: AppRouteConstants.buildTime, isMono: true)
+                                }
+                                diagnosticRow(label: "内嵌扩展包版本", value: AppRouteConstants.embeddedExtensionVersionDisplayString, isMono: true)
+                                if let hb = extensionHeartbeat {
+                                    let verMismatch = hb.version != AppRouteConstants.embeddedExtensionVersionDisplayString
+                                    diagnosticRow(
+                                        label: "扩展运行进程",
+                                        value: "PID \(hb.pid) · \(hb.version)",
+                                        isMono: true,
+                                        isAlert: verMismatch
+                                    )
+                                    diagnosticRow(
+                                        label: "扩展内存水位",
+                                        value: "驻留 \(AppRouteConstants.formatMegabytes(hb.footprintBytes)) / 峰值 \(AppRouteConstants.formatMegabytes(hb.peakFootprintBytes)) / 余 \(AppRouteConstants.formatMegabytes(hb.availableBytes))"
+                                    )
+                                    diagnosticRow(
+                                        label: "核心启动次数",
+                                        value: "\(hb.coreStartCount) 次 (\(hb.lastReloadReason))"
+                                    )
+                                    if verMismatch {
+                                        Text("检测到系统后台仍运行着覆盖安装前的旧版扩展进程（iOS 升级覆盖 IPA 时可能不自动重启常驻 VPN 扩展）。请前往系统「设置 → VPN」手动关开一次 AppRoute 或重启手机，让新版本扩展生效。")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
                                 diagnosticRow(label: "AppRoute 总开关", value: config.isEnabled ? "已开启 ✅" : "已关闭")
                                 diagnosticRow(label: "系统按需连接 (On-Demand)", value: systemOnDemandEnabled ? "已开启" : "已关闭")
                                 diagnosticRow(label: "内嵌扩展 (.appex)", value: appexPresent ? "已保留 ✅" : "缺失 ❌", isAlert: !appexPresent)
@@ -1542,13 +1782,21 @@ struct ContentView: View {
                                 .glassButton(prominent: false, tint: GlassTheme.cyan)
 
                                 Button {
+                                    exportAndShareDiagnosticLogs(fromDiagnosticsSheet: true)
+                                } label: {
+                                    Label("导出完整诊断日志文件", systemImage: "square.and.arrow.up")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .glassButton(prominent: true, tint: GlassTheme.accent)
+
+                                Button {
                                     refreshAll()
                                     showToast("诊断状态已重新检测")
                                 } label: {
                                     Label("重新运行自检", systemImage: "arrow.clockwise")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .glassButton(prominent: true, tint: GlassTheme.accent)
+                                .glassButton(prominent: false, tint: GlassTheme.accent)
 
                                 Divider().overlay(Color.primary.opacity(0.08))
 
@@ -1602,6 +1850,8 @@ struct ContentView: View {
         let ok = AppRouteStore.shared.clearAllLocalData()
         config = AppRouteStore.shared.loadConfig()
         logs = []
+        diagnosticEvents = []
+        extensionHeartbeat = nil
         trafficUsage = []
         configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
         appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
@@ -1626,7 +1876,8 @@ struct ContentView: View {
     // MARK: - Menus & Formatting
 
     private func nodeMenu(selection: Binding<String>, showsProtocol: Bool, compact: Bool = false, includeDirect: Bool = true) -> some View {
-        Menu {
+        let groups = config.nodes.groupedForDisplay(sources: config.subscriptionSources, searchText: "")
+        return Menu {
             if includeDirect {
                 Button { selection.wrappedValue = AppRouteConstants.directNodeId } label: {
                     HStack {
@@ -1637,12 +1888,29 @@ struct ContentView: View {
                     }
                 }
             }
-            ForEach(config.nodes) { node in
-                Button { selection.wrappedValue = node.id } label: {
-                    HStack {
-                        Text(showsProtocol ? "\(node.name) [\(node.protocolType)]" : node.name)
-                        if selection.wrappedValue == node.id {
-                            Image(systemName: "checkmark")
+            if groups.count > 1 {
+                ForEach(groups) { group in
+                    Section(group.title) {
+                        ForEach(group.nodes) { node in
+                            Button { selection.wrappedValue = node.id } label: {
+                                HStack {
+                                    Text(showsProtocol ? "\(node.name) [\(node.protocolType)]" : node.name)
+                                    if selection.wrappedValue == node.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ForEach(groups.first?.nodes ?? config.nodes) { node in
+                    Button { selection.wrappedValue = node.id } label: {
+                        HStack {
+                            Text(showsProtocol ? "\(node.name) [\(node.protocolType)]" : node.name)
+                            if selection.wrappedValue == node.id {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
@@ -1715,7 +1983,11 @@ struct ContentView: View {
     }
 
     private var hasDiagnosticAlert: Bool {
-        !appexPresent || !appGroupOK || lastDisconnectErrorText != "无"
+        let verMismatch: Bool = {
+            guard let hb = extensionHeartbeat else { return false }
+            return hb.version != AppRouteConstants.embeddedExtensionVersionDisplayString
+        }()
+        return !appexPresent || !appGroupOK || lastDisconnectErrorText != "无" || verMismatch
     }
 
     private var masterSubtitleText: String {
@@ -1810,7 +2082,7 @@ struct ContentView: View {
 
     private func logBadgeColor(_ route: String) -> Color {
         let upper = route.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if upper.contains("ERROR") { return GlassTheme.coral }
+        if upper.contains("ERROR") || upper == "WARN" { return GlassTheme.coral }
         if upper == "DIRECT" || upper == "DIRECT-ONLY" || upper.hasPrefix("DIRECT ") || upper.hasPrefix("DIRECT(") || upper == "STOP" || upper == "STANDBY" {
             return .secondary
         }
@@ -1828,9 +2100,35 @@ struct ContentView: View {
 
     private func refreshAll() {
         AppRouteStore.shared.ensureRuntimeArtifactsSynced()
-        config = AppRouteStore.shared.loadConfig()
+        var loaded = AppRouteStore.shared.loadConfig()
+        let cleanup = loaded.cleanupLegacyAndDuplicateNodes()
+        if cleanup.removedCount > 0 {
+            AppRouteStore.shared.saveConfig(loaded)
+            AppRouteStore.shared.appendDiagnosticEvent(
+                level: "INFO",
+                category: "CONFIG",
+                message: "已自动清理历史导入/重复节点 \(cleanup.removedCount) 个，平滑迁移规则引用 \(cleanup.remappedCount) 处，当前有效节点 \(loaded.nodes.count) 个"
+            )
+            DispatchQueue.main.async {
+                if self.vpnStatus == .connected {
+                    self.notifyProvider(changedBundleId: "", quiet: true)
+                }
+                self.showToast("已自动清理 \(cleanup.removedCount) 个重复历史节点")
+            }
+        }
+        config = loaded
         logs = AppRouteStore.shared.loadLogs()
+        diagnosticEvents = AppRouteStore.shared.loadDiagnosticEvents()
+        extensionHeartbeat = AppRouteStore.shared.loadExtensionHeartbeat()
         trafficUsage = AppRouteStore.shared.loadTrafficUsage()
+        if !didLogAppLaunch {
+            didLogAppLaunch = true
+            AppRouteStore.shared.appendDiagnosticEvent(
+                level: "INFO",
+                category: "LIFECYCLE",
+                message: "主程序启动: \(AppRouteConstants.versionDisplayString), 扩展包=\(AppRouteConstants.embeddedExtensionVersionDisplayString), 订阅数=\(loaded.subscriptionSources.count), 节点数=\(loaded.nodes.count)"
+            )
+        }
         ensureDefaultRulesInitialized()
         runSelfCheck()
         maybeAutoUpdateSubscriptions()
@@ -2341,7 +2639,31 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Subscription Management
+    // MARK: - Subscription Management & Log File Export
+
+    private func exportAndShareDiagnosticLogs(fromDiagnosticsSheet: Bool = false) {
+        guard let url = AppRouteStore.shared.exportDiagnosticReportFile(
+            vpnStatusSummary: statusName(vpnStatus),
+            systemOnDemandEnabled: systemOnDemandEnabled,
+            appexPresent: appexPresent,
+            appexBundleId: appexBundleId,
+            mdmProviderId: mdmProviderId,
+            mdmBoundApps: mdmBoundAppIDs,
+            lastDisconnectError: lastDisconnectErrorText
+        ) else {
+            showToast("生成诊断日志文件失败")
+            return
+        }
+        exportedLogFileURL = url
+        if fromDiagnosticsSheet {
+            activeSheet = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                activeSheet = .shareLogs
+            }
+        } else {
+            activeSheet = .shareLogs
+        }
+    }
 
     private func applySubscriptionImport(_ result: SubscriptionImportResult, quiet: Bool = false) {
         if let sourceURL = result.sourceURL, !sourceURL.isEmpty {
@@ -2350,12 +2672,10 @@ struct ContentView: View {
             var taggedNodes = result.nodes
             for i in taggedNodes.indices { taggedNodes[i].subscriptionSourceId = sourceID }
 
-            // Migrate legacy single-subscription imported nodes on their first tagged import;
-            // outboundJSON distinguishes them from manually added / local-port SOCKS entries.
-            if existing == nil && config.subscriptionURL == sourceURL {
-                config.nodes.removeAll { $0.subscriptionSourceId == nil && $0.outboundJSON != nil }
-            }
+            // Preserve rule/default references across node updates of the same subscription by matching name or endpoint.
+            let previousSourceNodes = config.nodes.filter { $0.subscriptionSourceId == sourceID }
             config.nodes.removeAll { $0.subscriptionSourceId == sourceID }
+
             let otherIDs = Set(config.nodes.map(\.id))
             var usedIDs = otherIDs
             for i in taggedNodes.indices {
@@ -2366,22 +2686,46 @@ struct ContentView: View {
                 usedIDs.insert(candidate)
                 taggedNodes[i].id = candidate
             }
+
+            if !previousSourceNodes.isEmpty {
+                var newByName: [String: String] = [:]
+                var newByEndpoint: [String: String] = [:]
+                for n in taggedNodes {
+                    let nk = n.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !nk.isEmpty && newByName[nk] == nil { newByName[nk] = n.id }
+                    let ek = "\(n.protocolType.uppercased())|\(n.host.lowercased())|\(n.port)"
+                    if newByEndpoint[ek] == nil { newByEndpoint[ek] = n.id }
+                }
+                for old in previousSourceNodes where !taggedNodes.contains(where: { $0.id == old.id }) {
+                    let nk = old.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let ek = "\(old.protocolType.uppercased())|\(old.host.lowercased())|\(old.port)"
+                    if let replacement = newByName[nk] ?? newByEndpoint[ek] {
+                        if config.defaultNodeId == old.id { config.defaultNodeId = replacement }
+                        for idx in config.rules.indices where config.rules[idx].targetNodeId == old.id {
+                            config.rules[idx].targetNodeId = replacement
+                        }
+                    }
+                }
+            }
+
             config.nodes.append(contentsOf: taggedNodes)
 
             var source = existing ?? SubscriptionSource(name: result.sourceName, url: sourceURL)
             if !result.sourceName.isEmpty { source.name = result.sourceName }
             source.userInfo = result.userInfo ?? source.userInfo
+            source.statusLine = result.statusLine ?? source.statusLine
             source.lastUpdatedAt = Date()
             source.lastNodeCount = taggedNodes.count
             source.lastFilteredCount = result.filteredInfoCount
             source.lastDuplicateCount = result.duplicateCount
             source.lastError = nil
-            if let idx = config.subscriptionSources.firstIndex(where: { $0.url == sourceURL }) {
+            if let idx = config.subscriptionSources.firstIndex(where: { $0.id == sourceID }) {
                 config.subscriptionSources[idx] = source
             } else {
                 config.subscriptionSources.append(source)
             }
             config.subscriptionURL = sourceURL
+            _ = config.cleanupLegacyAndDuplicateNodes()
             sanitizeNodeReferences()
         } else if result.replaceExisting {
             config.nodes = result.nodes
@@ -2392,7 +2736,6 @@ struct ContentView: View {
             var endpoints = Set(config.nodes.map { "\($0.protocolType.uppercased())|\($0.host.lowercased())|\($0.port)" })
             for node in result.nodes {
                 if let idx = config.nodes.firstIndex(where: { $0.id == node.id }) {
-                    // Refresh updated credentials/transport for matching node ID in place.
                     var updated = node
                     updated.subscriptionSourceId = config.nodes[idx].subscriptionSourceId
                     config.nodes[idx] = updated
@@ -2403,77 +2746,74 @@ struct ContentView: View {
                 endpoints.insert(endpoint)
                 config.nodes.append(node)
             }
+            _ = config.cleanupLegacyAndDuplicateNodes()
         }
         persistAndNotify(changedBundleId: nil, quiet: true)
+        diagnosticEvents = AppRouteStore.shared.loadDiagnosticEvents()
         if !quiet {
-            showToast("已导入 \(result.nodes.count) 个节点（过滤提示 \(result.filteredInfoCount)，去重 \(result.duplicateCount)）")
+            showToast("已导入「\(result.sourceName)」\(result.nodes.count) 个节点")
+        }
+    }
+
+    private func updateSubscriptionSource(_ source: SubscriptionSource, newName: String, newURL: String, refreshNow: Bool) {
+        guard let idx = config.subscriptionSources.firstIndex(where: { $0.id == source.id }) else { return }
+        config.subscriptionSources[idx].name = newName
+        config.subscriptionSources[idx].url = newURL
+        config.subscriptionSources[idx].lastError = nil
+        if config.subscriptionURL == source.url {
+            config.subscriptionURL = newURL
+        }
+        AppRouteStore.shared.saveConfig(config)
+        AppRouteStore.shared.appendDiagnosticEvent(
+            level: "INFO",
+            category: "SUBSCRIPTION",
+            message: "已修改订阅来源「\(newName)」(\(AppRouteConstants.redactURL(newURL))), 立即刷新=\(refreshNow)"
+        )
+        let updated = config.subscriptionSources[idx]
+        if refreshNow {
+            refreshSubscription(updated, manual: true)
+        } else {
+            showToast("已保存订阅「\(newName)」")
         }
     }
 
     private func refreshSubscription(_ source: SubscriptionSource, manual: Bool) {
-        guard !refreshingSubscriptionIDs.contains(source.id),
-              let url = URL(string: source.url) else { return }
+        guard !refreshingSubscriptionIDs.contains(source.id) else { return }
         refreshingSubscriptionIDs.insert(source.id)
-        var request = URLRequest(url: url, timeoutInterval: 25)
-        request.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, response, networkError in
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let headerInfo: SubscriptionUserInfo? = {
-                guard let http = response as? HTTPURLResponse,
-                      let raw = http.value(forHTTPHeaderField: "subscription-userinfo"), !raw.isEmpty else { return nil }
-                return SubscriptionUserInfo(header: raw)
-            }()
-            var analysis: SubscriptionAnalysisPayload?
-            var analysisError: String?
-            if networkError == nil, statusCode >= 200, statusCode < 300,
-               let data, let text = String(data: data, encoding: .utf8) {
-                var parseErr: NSError?
-                let json = ApproutecoreAnalyzeSubscription(text, &parseErr)
-                if let parseErr {
-                    analysisError = parseErr.localizedDescription
-                } else if let parsedData = json.data(using: .utf8) {
-                    analysis = try? JSONDecoder().decode(SubscriptionAnalysisPayload.self, from: parsedData)
-                }
-            }
-            DispatchQueue.main.async {
+        let session = connectedTunnelSession
+        let proxyNodeID = preferredActiveProxyNodeID
+
+        Task {
+            let fetchOutcome = await SubscriptionFetcher.fetchAndAnalyze(
+                urlString: source.url,
+                customRemark: "",
+                existingSourceName: source.name,
+                tunnelSession: session,
+                preferredProxyNodeID: proxyNodeID
+            )
+            await MainActor.run {
                 refreshingSubscriptionIDs.remove(source.id)
-                if let networkError {
-                    recordSubscriptionError(source.id, "网络请求失败：\(networkError.localizedDescription)")
-                    if manual { showToast("订阅刷新失败") }
-                    return
-                }
-                guard statusCode >= 200, statusCode < 300 else {
-                    recordSubscriptionError(source.id, "订阅服务器返回 HTTP \(statusCode)")
-                    if manual { showToast("订阅刷新失败 (HTTP \(statusCode))") }
-                    return
-                }
-                guard let analysis, !analysis.nodes.isEmpty, analysisError == nil else {
-                    recordSubscriptionError(source.id, analysisError ?? "未解析出有效节点")
-                    if manual { showToast("订阅解析失败") }
-                    return
-                }
-                let nodes = analysis.nodes.map {
-                    ProxyNode(id: $0.id, name: $0.name, protocolType: $0.protocolType, host: $0.host,
-                              port: UInt16(clamping: $0.port), udpDisabled: $0.udpDisabled ?? false, outboundJSON: $0.outboundJSON)
-                }
-                let currentSource = config.subscriptionSources.first(where: { $0.id == source.id }) ?? source
-                let result = SubscriptionImportResult(
-                    nodes: nodes, sourceURL: source.url, sourceName: currentSource.name,
-                    replaceExisting: true, userInfo: headerInfo, rawCount: analysis.rawCount,
-                    filteredInfoCount: analysis.filteredInfoCount, duplicateCount: analysis.duplicateCount
-                )
-                if isSuspiciousSubscriptionDrop(old: currentSource.lastNodeCount, new: nodes.count) {
-                    if manual {
-                        pendingSubscriptionResult = result
-                        showSubscriptionAnomalyAlert = true
-                    } else {
-                        recordSubscriptionError(source.id, "自动更新已保护性跳过：节点数从 \(currentSource.lastNodeCount) 降至 \(nodes.count)，请手动确认。")
+                diagnosticEvents = AppRouteStore.shared.loadDiagnosticEvents()
+                switch fetchOutcome {
+                case .failure(let err):
+                    recordSubscriptionError(source.id, err.message)
+                    if manual { showToast("订阅刷新失败：\(err.message)") }
+                case .success(var result):
+                    let currentSource = config.subscriptionSources.first(where: { $0.id == source.id }) ?? source
+                    result.sourceName = currentSource.name
+                    if isSuspiciousSubscriptionDrop(old: currentSource.lastNodeCount, new: result.nodes.count) {
+                        if manual {
+                            pendingSubscriptionResult = result
+                            showSubscriptionAnomalyAlert = true
+                        } else {
+                            recordSubscriptionError(source.id, "自动更新已保护性跳过：节点数从 \(currentSource.lastNodeCount) 降至 \(result.nodes.count)，请手动确认。")
+                        }
+                        return
                     }
-                    return
+                    applySubscriptionImport(result, quiet: !manual)
                 }
-                applySubscriptionImport(result, quiet: !manual)
             }
-        }.resume()
+        }
     }
 
     private func recordSubscriptionError(_ sourceID: String, _ message: String) {
@@ -2499,21 +2839,24 @@ struct ContentView: View {
         }
     }
 
-    private func removeSubscriptionSource(_ source: SubscriptionSource, removeNodes: Bool) {
+    private func removeSubscriptionSource(_ source: SubscriptionSource) {
         config.subscriptionSources.removeAll { $0.id == source.id }
         if config.subscriptionURL == source.url {
             config.subscriptionURL = config.subscriptionSources.last?.url ?? ""
         }
-        if removeNodes {
-            config.nodes.removeAll { $0.subscriptionSourceId == source.id }
-            sanitizeNodeReferences()
-        } else {
-            for i in config.nodes.indices where config.nodes[i].subscriptionSourceId == source.id {
-                config.nodes[i].subscriptionSourceId = nil
-            }
+        config.nodes.removeAll { $0.subscriptionSourceId == source.id }
+        _ = config.cleanupLegacyAndDuplicateNodes()
+        sanitizeNodeReferences()
+        if selectedNodeSourceFilter == source.id {
+            selectedNodeSourceFilter = "__all__"
         }
+        AppRouteStore.shared.appendDiagnosticEvent(
+            level: "INFO",
+            category: "SUBSCRIPTION",
+            message: "已删除订阅来源「\(source.name)」及其所属节点"
+        )
         persistAndNotify(changedBundleId: nil, quiet: true)
-        showToast(removeNodes ? "已删除来源及所属节点" : "已移除来源记录并保留节点")
+        showToast("已删除订阅「\(source.name)」及所属节点")
     }
 
     private func statusName(_ s: NEVPNStatus) -> String {

@@ -15,6 +15,12 @@ NSArray<NSString *> *AppRouteExtractVPNSafariDomains(NSArray *managers);
 /// Human-readable dump of candidate runtime fields for diagnostics.
 NSString *AppRouteRuntimeDiagnostics(NSArray *managers);
 
+/// Remaining memory budget in bytes before the process hits its iOS Jetsam limit (`os_proc_available_memory`).
+uint64_t AppRouteAvailableMemoryBytes(void);
+
+/// Current resident `phys_footprint` in bytes reported by Mach `TASK_VM_INFO`.
+uint64_t AppRoutePhysFootprintBytes(void);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* AppRouteBridge_h */

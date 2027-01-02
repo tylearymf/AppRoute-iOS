@@ -15,9 +15,15 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     private let localSocksPort: UInt16 = AppRouteConstants.defaultLocalSocksPort
     private let sessionSecret = UUID().uuidString
+    private let processBootAt = Date()
     private var lastCoreSignature = ""
     private var lastRulesSignature = ""
     private var lastGlobalRouteSignature = ""
+    private var peakFootprintBytes: UInt64 = 0
+    private var coreStartCount: Int = 0
+    private var lastReloadReason: String = "boot"
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var lastMemTrimAt: TimeInterval = 0
 
     private struct ResolvedRoute {
         let mode: RouteMode
@@ -105,19 +111,48 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
-        _ = reloadConfigAndCore(forceRestart: true)
+        let currentPID = getpid()
+        if let prev = AppRouteStore.shared.loadExtensionHeartbeat(), prev.pid != currentPID {
+            if !prev.cleanExit {
+                let peakMB = AppRouteConstants.formatMegabytes(prev.peakFootprintBytes)
+                let lastMB = AppRouteConstants.formatMegabytes(prev.footprintBytes)
+                let availMB = AppRouteConstants.formatMegabytes(prev.availableBytes)
+                let warnMsg = "检测到上次扩展进程非正常终止(疑似系统内存回收或覆盖升级): PID=\(prev.pid), 版本=\(prev.version), 最后驻留=\(lastMB), 峰值=\(peakMB), 剩余预算=\(availMB), 连接=TCP \(prev.activeTCPCount)/UDP \(prev.activeUDPCount)"
+                AppRouteStore.shared.appendDiagnosticEventSync(level: "WARN", category: "LIFECYCLE", message: warnMsg)
+                AppRouteStore.shared.appendLog(
+                    FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "WARN", status: "上次扩展异常退出 (驻留\(lastMB)/余\(availMB))")
+                )
+            } else {
+                AppRouteStore.shared.appendDiagnosticEventSync(
+                    level: "INFO",
+                    category: "LIFECYCLE",
+                    message: "扩展新进程启动 (PID=\(currentPID), 版本=\(AppRouteConstants.versionDisplayString))；上次正常退出原因: \(prev.stopReasonText ?? "unknown")"
+                )
+            }
+        } else {
+            AppRouteStore.shared.appendDiagnosticEventSync(
+                level: "INFO",
+                category: "LIFECYCLE",
+                message: "扩展进程启动 (PID=\(currentPID), 版本=\(AppRouteConstants.versionDisplayString))"
+            )
+        }
+
+        _ = reloadConfigAndCore(forceRestart: true, trigger: "startProxy")
+        startHeartbeatMonitor()
+
         let (enabled, activeCount, totalCount): (Bool, Int, Int) = {
             lock.lock(); defer { lock.unlock() }
             return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
         }()
         let running = ApproutecoreIsRunning()
+        let memText = currentMemoryShortSummary()
         if !enabled {
             AppRouteStore.shared.appendLog(
                 FlowLogEntry(
                     bundleId: "SYSTEM",
                     destination: "-",
                     routedVia: "STANDBY",
-                    status: "总开关已关闭（直连透传，核心未启动）"
+                    status: "总开关已关闭（直连透传，\(AppRouteConstants.buildRevision.isEmpty ? AppRouteConstants.versionDisplayString : AppRouteConstants.buildRevision)）"
                 )
             )
         } else {
@@ -126,7 +161,9 @@ final class AppProxyProvider: NEAppProxyProvider {
                     bundleId: "SYSTEM",
                     destination: "127.0.0.1:\(localSocksPort)",
                     routedVia: running ? "SING-BOX" : "DIRECT-ONLY",
-                    status: running ? "sing-box 核心已启动 (加载 \(activeCount)/\(totalCount) 节点)" : "核心未启动（仅直连可用）"
+                    status: running
+                        ? "sing-box 已启动 (活跃 \(activeCount)/\(totalCount) 节点 · \(memText))"
+                        : "核心未启动（仅直连可用 · \(memText)）"
                 )
             )
         }
@@ -134,12 +171,20 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        stopHeartbeatMonitor()
+        let reasonText = Self.describeStopReason(reason)
         closeAllFlows()
         TrafficTracker.shared.flush()
         var stopErr: NSError?
         ApproutecoreStop(&stopErr)
+        recordHeartbeatSnapshot(cleanExit: true, stopReasonCode: reason.rawValue, stopReasonText: reasonText)
+        AppRouteStore.shared.appendDiagnosticEventSync(
+            level: "INFO",
+            category: "LIFECYCLE",
+            message: "stopProxy 调用: \(reasonText) (code=\(reason.rawValue), \(currentMemoryShortSummary()))"
+        )
         AppRouteStore.shared.appendLog(
-            FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STOP", status: "已停止 (reason=\(reason.rawValue))")
+            FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STOP", status: "扩展已停止: \(reasonText)")
         )
         AppRouteStore.shared.flushLogs()
         completionHandler()
@@ -147,49 +192,36 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let msg = String(data: messageData, encoding: .utf8) ?? ""
-        let reloadOutcome = reloadConfigAndCore(forceRestart: msg == "__master_on__")
-        let (enabled, activeCount, totalCount): (Bool, Int, Int) = {
-            lock.lock(); defer { lock.unlock() }
-            return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
-        }()
-        let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
+
+        // 1. Read-only health/version ping — NEVER reload or restart sing-box here.
         if msg == "__ping__" {
+            let (enabled, activeCount, totalCount): (Bool, Int, Int) = {
+                lock.lock(); defer { lock.unlock() }
+                return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
+            }()
+            let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
             let masterState = enabled ? "总开关开启" : "总开关已关闭"
+            let memText = currentMemoryShortSummary()
+            recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
             AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "PING", status: "主 App 通信正常 (\(masterState), \(coreState), 活跃\(activeCount)/\(totalCount))")
+                FlowLogEntry(
+                    bundleId: "SYSTEM",
+                    destination: "-",
+                    routedVia: "PING",
+                    status: "\(AppRouteConstants.versionDisplayString) | \(masterState), \(coreState), 活跃\(activeCount)/\(totalCount), \(memText)"
+                )
             )
-            completionHandler?(Data("pong (\(masterState), \(coreState), 活跃\(activeCount)/\(totalCount)节点)".utf8))
+            completionHandler?(Data("pong (\(AppRouteConstants.versionDisplayString), \(masterState), \(coreState), 活跃\(activeCount)/\(totalCount), \(memText))".utf8))
             return
         }
-        if msg == "__master_off__" {
-            // Force standby direct mode in memory even if shared-file read raced with the UI write.
-            lock.lock()
-            runtimeConfig.isEnabled = false
-            lastCoreSignature = ""
-            lock.unlock()
-            if ApproutecoreIsRunning() {
-                var stopErr: NSError?
-                ApproutecoreStop(&stopErr)
-            }
-            let closed = closeAllFlows()
-            AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STANDBY", status: "总开关已关闭，停止核心并断开 \(closed) 条连接")
-            )
-            AppRouteStore.shared.flushLogs()
-            completionHandler?(Data("总开关已关闭，已断开 \(closed) 条连接".utf8))
-            return
-        }
-        if msg == "__master_on__" {
-            let closed = closeAllFlows()
-            AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "SING-BOX", status: "总开关已开启 (\(coreState), 加载 \(activeCount)/\(totalCount) 节点)，重置 \(closed) 条连接")
-            )
-            AppRouteStore.shared.flushLogs()
-            completionHandler?(Data("总开关已开启 (\(coreState))，重置 \(closed) 条连接".utf8))
-            return
-        }
+
+        // 2. Exit IP probe — only ensure core is booted if master is enabled and core isn't running yet.
         if let probeNodeId = extractProbeNodeID(from: msg), let reply = completionHandler {
-            guard enabled else {
+            let enabled = isMasterEnabled
+            if enabled && !ApproutecoreIsRunning() {
+                _ = reloadConfigAndCore(forceRestart: false, trigger: "probe_wakeup")
+            }
+            guard isMasterEnabled else {
                 let fallback: [String: Any] = ["ok": false, "tag": probeNodeId, "error": "总开关已关闭，请先开启总开关"]
                 let data = (try? JSONSerialization.data(withJSONObject: fallback)) ?? Data("{\"ok\":false}".utf8)
                 reply(data)
@@ -209,19 +241,111 @@ final class AppProxyProvider: NEAppProxyProvider {
             }
             return
         }
+
+        // 3. Proxy-assisted subscription fetch — uses running sing-box outbound when direct fetch is geo/WAF/GFW blocked.
+        if let fetchReq = extractFetchSubscriptionRequest(from: msg), let reply = completionHandler {
+            if isMasterEnabled && !ApproutecoreIsRunning() {
+                _ = reloadConfigAndCore(forceRestart: false, trigger: "fetchSub_wakeup")
+            }
+            let chosenTag: String = {
+                lock.lock(); defer { lock.unlock() }
+                if !fetchReq.nodeID.isEmpty, runtimeConfig.activeNodes.contains(where: { $0.id == fetchReq.nodeID }) {
+                    return fetchReq.nodeID
+                }
+                return runtimeConfig.activeNodes.first?.id ?? ""
+            }()
+            guard isMasterEnabled, ApproutecoreIsRunning(), !chosenTag.isEmpty else {
+                let fallback: [String: Any] = ["ok": false, "statusCode": 0, "error": "当前无运行中的代理出站节点可用于代拉取"]
+                let data = (try? JSONSerialization.data(withJSONObject: fallback)) ?? Data("{\"ok\":false}".utf8)
+                reply(data)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var fetchErr: NSError?
+                let json = ApproutecoreFetchSubscriptionViaOutbound(fetchReq.url, chosenTag, 18, &fetchErr)
+                if fetchErr != nil && json.isEmpty {
+                    let fallback: [String: Any] = ["ok": false, "statusCode": 0, "error": fetchErr?.localizedDescription ?? "经代理拉取订阅失败"]
+                    let data = (try? JSONSerialization.data(withJSONObject: fallback)) ?? Data("{\"ok\":false}".utf8)
+                    reply(data)
+                } else {
+                    reply(Data(json.utf8))
+                }
+            }
+            return
+        }
+
+        // 4. Master off -> enter zero-memory standby direct mode immediately.
+        if msg == "__master_off__" {
+            lock.lock()
+            runtimeConfig.isEnabled = false
+            lastCoreSignature = ""
+            lastReloadReason = "master_off"
+            lock.unlock()
+            if ApproutecoreIsRunning() {
+                var stopErr: NSError?
+                ApproutecoreStop(&stopErr)
+            }
+            let closed = closeAllFlows()
+            recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
+            AppRouteStore.shared.appendDiagnosticEvent(level: "INFO", category: "CORE", message: "总开关关闭: 停止 sing-box 并断开 \(closed) 条连接")
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "STANDBY", status: "总开关已关闭，停止核心并断开 \(closed) 条连接")
+            )
+            AppRouteStore.shared.flushLogs()
+            completionHandler?(Data("总开关已关闭，已断开 \(closed) 条连接".utf8))
+            return
+        }
+
+        // 5. Master on or config change -> diff-based reload (only restarts sing-box if not running or active nodes changed).
+        let triggerLabel = msg.isEmpty ? "config_sync" : msg
+        let reloadOutcome = reloadConfigAndCore(forceRestart: false, trigger: triggerLabel)
+        let (_, activeCount, totalCount): (Bool, Int, Int) = {
+            lock.lock(); defer { lock.unlock() }
+            return (runtimeConfig.isEnabled, runtimeConfig.activeNodes.count, runtimeConfig.totalNodeCount)
+        }()
+        let coreState = ApproutecoreIsRunning() ? "sing-box运行中" : "未启动"
+
+        if msg == "__master_on__" {
+            let closed = closeAllFlows()
+            AppRouteStore.shared.appendLog(
+                FlowLogEntry(
+                    bundleId: "SYSTEM",
+                    destination: "-",
+                    routedVia: "SING-BOX",
+                    status: "总开关生效 (\(coreState), 活跃 \(activeCount)/\(totalCount) 节点)，重置 \(closed) 条连接"
+                )
+            )
+            AppRouteStore.shared.flushLogs()
+            completionHandler?(Data("已就绪 (\(coreState), 活跃\(activeCount)/\(totalCount))，重置 \(closed) 条连接".utf8))
+            return
+        }
         if !msg.isEmpty {
             let closed = closeFlows(for: msg)
-            AppRouteStore.shared.appendLog(
-                FlowLogEntry(bundleId: msg, destination: "-", routedVia: "RELOAD", status: "热更新并断开 \(closed) 条旧连接")
-            )
+            if closed > 0 || reloadOutcome.restartedCore {
+                AppRouteStore.shared.appendLog(
+                    FlowLogEntry(
+                        bundleId: msg,
+                        destination: "-",
+                        routedVia: "RELOAD",
+                        status: reloadOutcome.restartedCore
+                            ? "切换出站并重载核心 (\(reloadOutcome.reason))，断开 \(closed) 条旧连接"
+                            : "策略热更新，断开 \(closed) 条旧连接"
+                    )
+                )
+            }
             completionHandler?(Data("reloaded (\(coreState)), closed \(closed)".utf8))
         } else {
             var closed = 0
             if reloadOutcome.shouldResetAllFlows {
                 closed = closeAllFlows()
-                if closed > 0 {
+                if closed > 0 || reloadOutcome.restartedCore {
                     AppRouteStore.shared.appendLog(
-                        FlowLogEntry(bundleId: "SYSTEM", destination: "-", routedVia: "RELOAD", status: "全局配置更新，断开 \(closed) 条存量连接")
+                        FlowLogEntry(
+                            bundleId: "SYSTEM",
+                            destination: "-",
+                            routedVia: "RELOAD",
+                            status: "全局配置更新 (\(reloadOutcome.reason))，断开 \(closed) 条存量连接"
+                        )
                     )
                 }
             } else {
@@ -281,36 +405,57 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     // MARK: - sing-box Core Lifecycle (Minimal Runtime Storage Split)
 
-    private func reloadConfigAndCore(forceRestart: Bool) -> (restartedCore: Bool, shouldResetAllFlows: Bool) {
+    private func reloadConfigAndCore(forceRestart: Bool, trigger: String) -> (restartedCore: Bool, shouldResetAllFlows: Bool, reason: String) {
         let fresh = AppRouteStore.shared.loadRuntimeConfig()
         let sigEncoder = JSONEncoder()
         sigEncoder.outputFormatting = [.sortedKeys]
         let nodesSig = (try? sigEncoder.encode(fresh.activeNodes)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let coreSig = "\(fresh.isEnabled)|\(nodesSig)"
         let globalSig = "\(fresh.isEnabled)|\(fresh.defaultRouteMode.rawValue)|\(fresh.defaultNodeId)|\(fresh.rejectQUIC443)|\(fresh.rulesSignature)"
+        let runningBefore = ApproutecoreIsRunning()
 
         lock.lock()
         let wasEnabled = runtimeConfig.isEnabled
+        let prevCoreSig = lastCoreSignature
+        let prevRulesSig = lastRulesSignature
         runtimeConfig = fresh
         let globalChanged = !lastGlobalRouteSignature.isEmpty && globalSig != lastGlobalRouteSignature
         lastGlobalRouteSignature = globalSig
         if !fresh.isEnabled {
             lastCoreSignature = ""
+            lastReloadReason = "standby_disabled(\(trigger))"
             lock.unlock()
             UDPFlowSession.resetUDPCircuitBreaker()
-            if ApproutecoreIsRunning() {
+            if runningBefore {
                 var stopErr: NSError?
                 ApproutecoreStop(&stopErr)
+                AppRouteStore.shared.appendDiagnosticEvent(level: "INFO", category: "CORE", message: "sing-box 已停止 (原因: 总开关关闭, trigger=\(trigger))")
             }
-            return (false, wasEnabled || globalChanged)
+            recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
+            return (false, wasEnabled || globalChanged, "standby")
         }
-        let needRulesReload = forceRestart || fresh.rulesSignature != lastRulesSignature
+        let needRulesReload = forceRestart || fresh.rulesSignature != prevRulesSig
         if needRulesReload {
             lastRulesSignature = fresh.rulesSignature
         }
-        let needRestart = forceRestart || coreSig != lastCoreSignature || !ApproutecoreIsRunning()
+        let sigChanged = coreSig != prevCoreSig
+        let needRestart = forceRestart || sigChanged || !runningBefore
+        let restartReason: String
+        if forceRestart {
+            restartReason = "初始化启动(\(trigger))"
+        } else if !runningBefore {
+            restartReason = "核心未运行自动拉起(\(trigger))"
+        } else if sigChanged {
+            restartReason = "活跃出站节点变更(\(trigger))"
+        } else if needRulesReload {
+            restartReason = "分流规则集热更新(\(trigger))"
+        } else {
+            restartReason = "路由映射同步(\(trigger))"
+        }
         if needRestart {
             lastCoreSignature = coreSig
+            coreStartCount += 1
+            lastReloadReason = restartReason
         }
         lock.unlock()
 
@@ -324,6 +469,19 @@ final class AppProxyProvider: NEAppProxyProvider {
             }
             var ruleErr: NSError?
             _ = ApproutecoreLoadRulesFromFile(rulesPath, &ruleErr)
+            if let ruleErr {
+                AppRouteStore.shared.appendDiagnosticEvent(
+                    level: "ERROR",
+                    category: "RULES",
+                    message: "扩展加载分流规则失败: \(ruleErr.localizedDescription)"
+                )
+            } else {
+                AppRouteStore.shared.appendDiagnosticEvent(
+                    level: "INFO",
+                    category: "RULES",
+                    message: "扩展已加载分流规则 (\(rulesPath.isEmpty ? "内置默认" : "自定义编译文件"), sig=\(fresh.rulesSignature))"
+                )
+            }
         }
 
         if needRestart {
@@ -337,18 +495,137 @@ final class AppProxyProvider: NEAppProxyProvider {
                     &err
                 )
                 if !ok {
+                    let errMsg = err?.localizedDescription ?? "unknown"
+                    AppRouteStore.shared.appendDiagnosticEventSync(
+                        level: "ERROR",
+                        category: "CORE",
+                        message: "sing-box 启动失败 (\(restartReason)): \(errMsg) | \(currentMemoryShortSummary())"
+                    )
                     AppRouteStore.shared.appendLog(
                         FlowLogEntry(
                             bundleId: "SYSTEM",
                             destination: "-",
                             routedVia: "ERROR",
-                            status: "sing-box 启动失败: \(err?.localizedDescription ?? "unknown")"
+                            status: "sing-box 启动失败: \(errMsg)"
                         )
+                    )
+                } else {
+                    AppRouteStore.shared.appendDiagnosticEvent(
+                        level: "INFO",
+                        category: "CORE",
+                        message: "sing-box 核心启动成功: 原因=\(restartReason), 活跃节点=\(fresh.activeNodes.count)/\(fresh.totalNodeCount), \(currentMemoryShortSummary())"
                     )
                 }
             }
         }
-        return (needRestart, needRestart || globalChanged)
+        recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
+        return (needRestart, needRestart || globalChanged, restartReason)
+    }
+
+    // MARK: - Memory & Heartbeat Telemetry
+
+    private func currentMemoryShortSummary() -> String {
+        let foot = AppRoutePhysFootprintBytes()
+        let avail = AppRouteAvailableMemoryBytes()
+        lock.lock()
+        if foot > peakFootprintBytes { peakFootprintBytes = foot }
+        lock.unlock()
+        return String(format: "内存%.1fM/余%.1fM", Double(foot) / 1_048_576.0, Double(avail) / 1_048_576.0)
+    }
+
+    private func startHeartbeatMonitor() {
+        stopHeartbeatMonitor()
+        recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
+        let timer = DispatchSource.makeTimerSource(queue: forwardQueue)
+        timer.schedule(deadline: .now() + 10, repeating: 10)
+        timer.setEventHandler { [weak self] in
+            self?.checkMemoryAndWriteHeartbeat()
+        }
+        lock.lock()
+        heartbeatTimer = timer
+        lock.unlock()
+        timer.resume()
+    }
+
+    private func stopHeartbeatMonitor() {
+        lock.lock()
+        let timer = heartbeatTimer
+        heartbeatTimer = nil
+        lock.unlock()
+        timer?.cancel()
+    }
+
+    private func checkMemoryAndWriteHeartbeat() {
+        let beforeFoot = AppRoutePhysFootprintBytes()
+        let beforeAvail = AppRouteAvailableMemoryBytes()
+        let now = Date().timeIntervalSince1970
+        var shouldTrim = false
+        lock.lock()
+        if beforeFoot > peakFootprintBytes { peakFootprintBytes = beforeFoot }
+        if ((beforeAvail > 0 && beforeAvail < 10 * 1024 * 1024) || beforeFoot > 36 * 1024 * 1024) && (now - lastMemTrimAt > 15) {
+            lastMemTrimAt = now
+            shouldTrim = true
+        }
+        lock.unlock()
+
+        if shouldTrim {
+            ApproutecoreTrimMemory()
+            let afterFoot = AppRoutePhysFootprintBytes()
+            let afterAvail = AppRouteAvailableMemoryBytes()
+            AppRouteStore.shared.appendDiagnosticEvent(
+                level: "WARN",
+                category: "MEMORY",
+                message: "扩展内存接近上限，已主动触发 TrimMemory: 驻留 \(AppRouteConstants.formatMegabytes(beforeFoot))->\(AppRouteConstants.formatMegabytes(afterFoot)), 剩余预算 \(AppRouteConstants.formatMegabytes(beforeAvail))->\(AppRouteConstants.formatMegabytes(afterAvail))"
+            )
+        }
+        recordHeartbeatSnapshot(cleanExit: false, stopReasonCode: nil, stopReasonText: nil)
+    }
+
+    private func recordHeartbeatSnapshot(cleanExit: Bool, stopReasonCode: Int?, stopReasonText: String?) {
+        let foot = AppRoutePhysFootprintBytes()
+        let avail = AppRouteAvailableMemoryBytes()
+        let snapshot: ExtensionHeartbeat = {
+            lock.lock()
+            defer { lock.unlock() }
+            if foot > peakFootprintBytes { peakFootprintBytes = foot }
+            return ExtensionHeartbeat(
+                pid: getpid(),
+                version: AppRouteConstants.versionDisplayString,
+                bootAt: processBootAt,
+                updatedAt: Date(),
+                cleanExit: cleanExit,
+                stopReasonCode: stopReasonCode,
+                stopReasonText: stopReasonText,
+                footprintBytes: foot,
+                peakFootprintBytes: peakFootprintBytes,
+                availableBytes: avail,
+                activeTCPCount: activeTCPConnections.count,
+                activeUDPCount: activeUDPSessions.count,
+                coreStartCount: coreStartCount,
+                lastReloadReason: lastReloadReason
+            )
+        }()
+        AppRouteStore.shared.saveExtensionHeartbeat(snapshot)
+    }
+
+    private static func describeStopReason(_ reason: NEProviderStopReason) -> String {
+        switch reason.rawValue {
+        case 0: return "无特定原因(none)"
+        case 1: return "用户手动断开(userInitiated)"
+        case 2: return "认证失败(providerFailed)"
+        case 3: return "无可用网络(noNetworkAvailable)"
+        case 4: return "网络切换待恢复(unrecoverableNetworkChange)"
+        case 5: return "配置被停用(providerDisabled)"
+        case 6: return "认证已取消(authenticationCanceled)"
+        case 7: return "VPN配置变更或移除(configurationFailed/Removed)"
+        case 8: return "系统空闲休眠(idleTimeout)"
+        case 9: return "配置已停用(configurationDisabled)"
+        case 10: return "配置已移除(configurationRemoved)"
+        case 11: return "被更高优先级配置接管(superceded)"
+        case 12: return "宿主App更新或卸载(userLogout/appUpdate)"
+        case 13, 14: return "系统休眠/睡眠断开(sleep)"
+        default: return "系统停止(code=\(reason.rawValue))"
+        }
     }
 
     // MARK: - TCP Forwarding
@@ -551,6 +828,11 @@ final class AppProxyProvider: NEAppProxyProvider {
         AppRouteStore.shared.enqueueLog(
             FlowLogEntry(bundleId: bundleId, destination: destination, routedVia: routedVia, status: "\(statusPrefix): \(shortReason)")
         )
+        AppRouteStore.shared.appendDiagnosticEvent(
+            level: "WARN",
+            category: "NETWORK",
+            message: "TCP \(statusPrefix) [\(bundleId)] -> \(destination) via \(routedVia): \(shortReason)"
+        )
     }
 
     private func shortTCPError(_ err: Error?) -> String {
@@ -625,7 +907,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         }
 
         func readFromRemote() {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { data, _, isComplete, err in
                 if let data, !data.isEmpty {
                     pumpLock.lock()
                     downloadedBytes += data.count
@@ -667,6 +949,16 @@ final class AppProxyProvider: NEAppProxyProvider {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "probe" else { return nil }
         return obj["nodeID"] as? String ?? ""
+    }
+
+    private func extractFetchSubscriptionRequest(from jsonString: String) -> (url: String, nodeID: String)? {
+        guard let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["type"] as? String == "fetchSub",
+              let url = obj["url"] as? String,
+              !url.isEmpty else { return nil }
+        let nodeID = (obj["nodeID"] as? String) ?? ""
+        return (url, nodeID)
     }
 
     private func extractEndpoint(from flow: NEAppProxyTCPFlow) -> (Network.NWEndpoint, String, UInt16, String)? {

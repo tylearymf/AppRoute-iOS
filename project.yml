@@ -14,6 +14,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "0.1"
     CURRENT_PROJECT_VERSION: "1"
+    APPROUTE_BUILD_REVISION: "r47 (dev)"
+    APPROUTE_BUILD_TIME: "2027-01-02"
     APPROUTE_MAIN_BUNDLE_ID: com.approute.ios
     APPROUTE_PROXY_BUNDLE_ID: com.approute.ios.proxy
     APPROUTE_APP_GROUP_ID: group.com.approute.ios
@@ -65,6 +67,7 @@ targets:
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         OTHER_LDFLAGS: "-lresolv"
+        SWIFT_OBJC_BRIDGING_HEADER: Shared/AppRouteBridge.h
     dependencies:
       - framework: Core/AppRouteCore.xcframework
         embed: false

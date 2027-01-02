@@ -9,9 +9,11 @@ Usage:
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -89,6 +91,18 @@ def update_project_yml(path: pathlib.Path, cfg: dict) -> None:
         rf"\g<1>{cfg['appGroupId']}",
         text,
     )
+    if cfg.get("buildRevision"):
+        text = re.sub(
+            r"(?m)^(\s*APPROUTE_BUILD_REVISION:\s*).*$",
+            rf'\g<1>"{cfg["buildRevision"]}"',
+            text,
+        )
+    if cfg.get("buildTime"):
+        text = re.sub(
+            r"(?m)^(\s*APPROUTE_BUILD_TIME:\s*).*$",
+            rf'\g<1>"{cfg["buildTime"]}"',
+            text,
+        )
 
     # Update AppRoute and AppRouteProxy bundle IDs specifically
     def replace_target_bundle_id(src: str, target_name: str, new_id: str) -> str:
@@ -134,15 +148,39 @@ def update_mobileconfig(path: pathlib.Path, cfg: dict) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def detect_git_build_stamp() -> tuple[str, str]:
+    rev_count = "0"
+    short_sha = "unknown"
+    try:
+        rev_count = subprocess.check_output(
+            ["git", "rev-list", "--count", "HEAD"],
+            cwd=str(ROOT),
+            text=True,
+        ).strip()
+        short_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=str(ROOT),
+            text=True,
+        ).strip()
+    except Exception:
+        pass
+    cn_tz = timezone(timedelta(hours=8))
+    build_time = datetime.now(cn_tz).strftime("%Y-%m-%d %H:%M")
+    return f"r{rev_count} ({short_sha})", build_time
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync AppRoute identifiers from approute.config.json")
     parser.add_argument("--main-bundle-id", default="", help="Override mainBundleId")
     parser.add_argument("--proxy-bundle-id", default="", help="Override proxyBundleId")
     parser.add_argument("--app-group-id", default="", help="Override appGroupId")
     parser.add_argument("--vpn-uuid", default="", help="Override vpnUUID")
+    parser.add_argument("--stamp-build", action="store_true", help="Stamp git commit revision and build time into project.yml")
     args = parser.parse_args()
 
     cfg = load_config(args)
+    if args.stamp_build:
+        cfg["buildRevision"], cfg["buildTime"] = detect_git_build_stamp()
 
     update_project_yml(ROOT / "project.yml", cfg)
     write_entitlements(ROOT / "AppRoute" / "AppRoute.entitlements", cfg["appGroupId"])
@@ -150,8 +188,9 @@ def main() -> int:
     update_mobileconfig(ROOT / "mdm" / "AppRoute-PerAppVPN.mobileconfig", cfg)
 
     print("Synced AppRoute identifiers:")
-    for k in ("mainBundleId", "proxyBundleId", "appGroupId", "vpnUUID"):
-        print(f"  {k}: {cfg[k]}")
+    for k in ("mainBundleId", "proxyBundleId", "appGroupId", "vpnUUID", "buildRevision", "buildTime"):
+        if k in cfg:
+            print(f"  {k}: {cfg[k]}")
     return 0
 
 

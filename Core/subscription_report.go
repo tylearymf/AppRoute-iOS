@@ -15,11 +15,15 @@ type SubscriptionAnalysis struct {
 	FilteredInfoCount int          `json:"filteredInfoCount"`
 	DuplicateCount    int          `json:"duplicateCount"`
 	FilteredNames     []string     `json:"filteredNames,omitempty"`
+	SuggestedName     string       `json:"suggestedName,omitempty"`
+	StatusLine        string       `json:"statusLine,omitempty"`
 }
 
 // AnalyzeSubscription parses a subscription, removes common traffic/expiry notice
-// pseudo-nodes, and deduplicates identical protocol/host/port endpoints.
+// pseudo-nodes, and deduplicates identical outbound configurations (preserving distinct
+// CDN/tunnel nodes that share a front-door host:port with different SNI, path, or credentials).
 func AnalyzeSubscription(raw string) (string, error) {
+	suggestedName, statusLine := extractSubscriptionMetadata(raw)
 	encoded, err := ParseSubscription(raw)
 	if err != nil {
 		return "", err
@@ -43,7 +47,7 @@ func AnalyzeSubscription(raw string) (string, error) {
 			}
 			continue
 		}
-		key := strings.ToUpper(node.ProtocolType) + "|" + strings.ToLower(strings.TrimSpace(node.Host)) + "|" + strconv.Itoa(node.Port)
+		key := nodeDeduplicationKey(node)
 		if _, exists := seenEndpoints[key]; exists {
 			duplicateCount++
 			continue
@@ -63,11 +67,66 @@ func AnalyzeSubscription(raw string) (string, error) {
 		FilteredInfoCount: filteredCount,
 		DuplicateCount:    duplicateCount,
 		FilteredNames:     filteredNames,
+		SuggestedName:     suggestedName,
+		StatusLine:        statusLine,
 	})
 	if err != nil {
 		return "", err
 	}
 	return string(out), nil
+}
+
+func nodeDeduplicationKey(node ParsedNode) string {
+	if node.OutboundJSON != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(node.OutboundJSON), &m); err == nil && len(m) > 0 {
+			delete(m, "tag")
+			if host, ok := m["server"].(string); ok {
+				m["server"] = strings.ToLower(strings.TrimSpace(host))
+			}
+			if canonical, err := json.Marshal(m); err == nil {
+				return string(canonical)
+			}
+		}
+	}
+	return strings.ToUpper(node.ProtocolType) + "|" + strings.ToLower(strings.TrimSpace(node.Host)) + "|" + strconv.Itoa(node.Port)
+}
+
+func extractSubscriptionMetadata(raw string) (suggestedName string, statusLine string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	inspectText := trimmed
+	if !strings.Contains(trimmed, "proxies:") && !containsScheme(trimmed) {
+		if dec, ok := tryBase64Decode(trimmed); ok && containsScheme(dec) {
+			inspectText = dec
+		}
+	}
+	for _, rawLine := range strings.Split(inspectText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "REMARKS=") && suggestedName == "" {
+			suggestedName = strings.TrimSpace(safePercentDecode(line[len("REMARKS="):]))
+		} else if strings.HasPrefix(upper, "STATUS=") && statusLine == "" {
+			statusLine = strings.TrimSpace(safePercentDecode(line[len("STATUS="):]))
+		} else if strings.HasPrefix(strings.ToLower(line), "# profile-title:") || strings.HasPrefix(strings.ToLower(line), "#profile-title:") {
+			idx := strings.IndexByte(line, ':')
+			if idx != -1 && suggestedName == "" {
+				val := strings.TrimSpace(line[idx+1:])
+				if strings.HasPrefix(strings.ToLower(val), "base64:") {
+					if dec, ok := tryBase64Decode(strings.TrimSpace(val[len("base64:"):])); ok {
+						val = strings.TrimSpace(dec)
+					}
+				}
+				suggestedName = val
+			}
+		}
+	}
+	return suggestedName, statusLine
 }
 
 func isSubscriptionInfoNode(node ParsedNode) bool {

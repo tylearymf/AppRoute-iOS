@@ -115,6 +115,15 @@ func IsRunning() bool {
 	return instance != nil
 }
 
+// TrimMemory proactively releases Go DNS caches, idle DoH sockets, and unused heap pages
+// when iOS NetworkExtension available memory headroom drops low.
+func TrimMemory() {
+	ClearDNSCaches()
+	TrimRouteCaches()
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
 // TestTCP measures TCP handshake latency in milliseconds (-1 on timeout/error).
 func TestTCP(host string, port int, timeoutMs int) int {
 	if host == "" || port <= 0 || port > 65535 {
