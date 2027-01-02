@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-基于 iOS 官方 `NEAppProxyProvider`（Per-App VPN）与内嵌 `sing-box` Go 内核的**按应用（Bundle ID）多节点分流**工具。
+基于 iOS 官方 `NEPacketTunnelProvider`（Per-App Packet Tunnel VPN，享有 50 MB 扩展内存预算）与内嵌 `gVisor` + `sing-box` Go 内核的**按应用（Bundle ID）多节点分流**工具。
 
 不同 App（如 Safari、Chrome、Edge、Telegram、YouTube、ChatGPT 等）可以各自绑定不同的代理节点，并独立选择 **直连**、**规则分流** 或 **全部代理**；未开启独立开关或未配置规则的应用流量按 **默认回退策略** 转发（默认 `DIRECT` 直连，也可指向指定代理节点或本机其他 VPN 端口）。
 
@@ -13,7 +13,7 @@
 - **按应用（Bundle ID）独立分流与三模式切换**：为每个 App 单独指定出站节点，并独立选择 **直连（`DIRECT`）**、**规则分流（`RULE`）** 或 **全部代理（`GLOBAL`）**；支持配置全局 **默认回退策略**。
 - **内置小火箭分流规则集（`.conf`）**：离线内置 `sr_top500_whitelist` 白名单与 `GEOIP,CN`，支持在线一键同步常用规则、导入自定义 Shadowrocket / Surge `.conf` 链接/文件/文本，并自动展开远程 `RULE-SET`。
 - **AppRoute 总开关与待机直连透传**：全新安装默认关闭总开关，开启后才启动 `sing-box` 并接管分流；关闭时进入**待机直连**——停止 `sing-box` 核心并断开旧连接，保持 VPN 隧道与系统按需连接原样，由扩展对绑定 App 做纯直连透传，避免因 MDM 锁定按需连接导致关闭后断网。如需彻底退出 VPN 改用其他 VPN，可在 iPhone「设置 → VPN」中手动断开 AppRoute。
-- **内嵌 `sing-box` 核心与 TCP/UDP 转发**：通过 `gomobile` 将 `sing-box`（v1.11）静态编译为 `AppRouteCore.xcframework`，启用 30MB 内存软上限与严格 GC 以稳定运行在 iOS NetworkExtension 50MB 内存限制内；支持 TCP 与 SOCKS5 UDP Associate 转发，默认拦截 UDP 443（使 QUIC 回退到 TCP 走代理）。
+- **内嵌 `gVisor` + `sing-box` 核心与进程内 TCP/UDP/DNS 转发**：通过 `gomobile` 将 `gVisor` 用户态协议栈与 `sing-box`（v1.11）静态编译为 `AppRouteCore.xcframework`，启用 30MB 内存软上限与严格 GC 以稳定运行在 iOS `NEPacketTunnelProvider` 50MB 内存限制内；支持按 `NEPacket.metadata.sourceAppSigningIdentifier` 识别来源 App 的多节点直拨、进程内分流 DNS 与 TLS SNI / HTTP Host 嗅探，默认拦截代理流量 UDP 443（发送 ICMP Port Unreachable 使 QUIC 毫秒级回退到 TCP 走代理）。
 - **多协议、多订阅与健康管理**：支持 Clash YAML、Base64 订阅及单条/批量分享链接（`VLESS`、`Trojan`、`VMess`、`Shadowsocks`、`Hysteria2`、`SOCKS5`、`HTTP`），支持手动添加 SOCKS5 / HTTP 节点与一键 TCP 握手测速；支持多订阅独立更新、`subscription-userinfo` 套餐用量与到期提醒、伪节点过滤、端点去重、前台 24 小时自动刷新及节点数异常暴跌保护确认。
 - **本机 VPN 端口扫描协同**：支持扫描 `127.0.0.1` 的 `1~65535` 端口（自动跳过内嵌 `10808` 端口）并实测 Google `generate_204` 连通性，一键添加本机已有 VPN 代理端口并设为默认回退节点。
 - **热更新与存量连接断开**：切换某个 App 的模式或出站节点后，主 App 通过 `sendProviderMessage` 通知扩展重载配置并主动断开该 App 旧连接，新策略秒级生效。
@@ -28,9 +28,9 @@
 
 | 必需项 | 说明 |
 | --- | --- |
-| **iOS 设备** | **iOS 17.0 及以上真机**（Xcode 模拟器无法完整运行 `NEAppProxyProvider`）。 |
-| **开发者证书与描述文件** | 必须为**主 App** 与 **`AppRouteProxy.appex`** 分别准备**显式 App ID**（⚠️ **不能使用通配符 `*` 描述文件**），且两者均需开启以下两项 Entitlements 并重新生成描述文件：<br>1. `com.apple.developer.networking.networkextension`（包含 `app-proxy-provider`）<br>2. `com.apple.security.application-groups`（绑定**同一个** App Group ID）<br>⚠️ 免费个人 Apple ID 证书**不包含** `app-proxy-provider` 权限，需要付费 Apple Developer 账号或具备对应 NetworkExtension 权限的签名证书。 |
-| **MDM 管理平台** | Apple 限制 `NEAppProxyProvider`（Per-App VPN）必须通过 MDM 下发 `com.apple.vpn.managed.applayer` 配置描述文件，并将目标 App 作为受管应用绑定到同一个 `VPNUUID`。<br>推荐使用 **[ManageEngine Mobile Device Manager Plus Cloud](https://www.manageengine.com/mobile-device-management/free-mdm-software.html)**（云端版，25 台设备以内永久免费，无需自建服务器；配置 APNs 推送证书只需普通免费 Apple ID，有效期 1 年）。 |
+| **iOS 设备** | **iOS 17.0 及以上真机**（Xcode 模拟器无法完整运行 `NEPacketTunnelProvider`）。 |
+| **开发者证书与描述文件** | 必须为**主 App** 与 **`AppRouteProxy.appex`** 分别准备**显式 App ID**（⚠️ **不能使用通配符 `*` 描述文件**），且两者均需开启以下两项 Entitlements 并重新生成描述文件：<br>1. `com.apple.developer.networking.networkextension`（包含 `packet-tunnel-provider`）<br>2. `com.apple.security.application-groups`（绑定**同一个** App Group ID）<br>⚠️ 免费个人 Apple ID 证书**不包含** `packet-tunnel-provider` 权限，需要付费 Apple Developer 账号或具备对应 NetworkExtension 权限的签名证书。 |
+| **MDM 管理平台** | Apple 限制按应用 Per-App VPN 必须通过 MDM 下发 `com.apple.vpn.managed.applayer`（`ProviderType = packet-tunnel`）配置描述文件，并将目标 App 作为受管应用绑定到同一个 `VPNUUID`。<br>推荐使用 **[ManageEngine Mobile Device Manager Plus Cloud](https://www.manageengine.com/mobile-device-management/free-mdm-software.html)**（云端版，25 台设备以内永久免费，无需自建服务器；配置 APNs 推送证书只需普通免费 Apple ID，有效期 1 年）。 |
 | **代理节点 / 订阅** | 至少一个可用的订阅链接（Clash YAML / Base64）、节点分享链接（VLESS / Trojan / VMess / SS / Hysteria2 / SOCKS5 / HTTP），或本机已开启的本地代理端口。 |
 | **构建环境（二选一）** | - **方式 A（推荐，无需 Mac）**：使用本仓库自带的 GitHub Actions 云端自动构建未签名 IPA。<br>- **方式 B（本地 macOS）**：Xcode 16+、Go 1.24+、Python 3、`xcodegen`、`gomobile`。 |
 
@@ -90,7 +90,7 @@ go mod tidy
 go get -tool golang.org/x/mobile/cmd/gobind@latest
 go get golang.org/x/mobile/bind@latest
 gomobile init
-gomobile bind -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls" -ldflags="-s -w" -o AppRouteCore.xcframework .
+gomobile bind -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls,with_gvisor" -ldflags="-s -w" -o AppRouteCore.xcframework .
 cd ..
 
 # 3. 生成 Xcode 工程并打开
@@ -146,7 +146,7 @@ open AppRoute.xcodeproj
 
 #### 4.3 在 ManageEngine 中添加需要分流的目标 App（App Repository）
 > **注意**：
-> - iOS 仅对“受管应用（Managed App）”且绑定了 Per-App VPN 的 App 触发 `NEAppProxyProvider` 拦截。
+> - iOS 仅对“受管应用（Managed App）”且绑定了 Per-App VPN 的 App 触发 `NEPacketTunnelProvider` 拦截。
 > - **Safari 是系统内置应用，无法在 App Repository 中搜索添加**；Safari 的分流仅由第 4.4 步的 **`Safari Domains`** 控制，且只对其中列出的域名生效。
 
 1. 进入 **Device Management → App Repository → Add App → Apple Store App**。
@@ -165,7 +165,7 @@ open AppRoute.xcodeproj
 | **Connection Type**（连接类型） | **`Custom SSL`** | 自定义 NetworkExtension 必选此项 |
 | **Identifier**（主 App Bundle ID / `VPNSubType`） | 第 3 步自检页的 **主 Bundle ID**（默认 `com.approute.ios`） | 必须与实际安装的主 App Bundle ID 完全一致 |
 | **Provider Bundle Identifier**（扩展 Bundle ID） | 第 3 步自检页的 **扩展 Bundle ID**（默认 `com.approute.ios.proxy`） | 必须与 `AppRouteProxy.appex` 的 Bundle ID 完全一致（**关键项，切勿留空**） |
-| **Provider Type**（提供者类型） | **`App Proxy`**（`app-proxy`） | ⚠️ 必须选 **App Proxy**（不要选 Packet Tunnel） |
+| **Provider Type**（提供者类型） | **`Packet Tunnel`**（`packet-tunnel`） | ⚠️ 必须选 **Packet Tunnel**（享有 50 MB 扩展内存上限，不要选 App Proxy） |
 | **Server Name / IP Address**（服务器地址） | `127.0.0.1` | 占位地址，实际转发由内嵌 `sing-box` 接管 |
 | **Authentication Type / Account / Password** | 选 `Password`（若必填，任意填占位值如 `approute`） | 本扩展不依赖此字段鉴权 |
 | **Connect Automatically / On-Demand Match App** | **开启（Enabled）**（与 `.mobileconfig` 默认值一致） | 打开被关联的 App 时由 iOS 自动按需唤醒扩展；在 App 内开关 **「AppRoute 总开关」** 时会自动同步尝试启停系统按需连接。若 MDM 锁定了按需连接导致关闭总开关时无法修改，扩展会自动停核并切为纯直连透传，如需彻底放行流量（例如改用其他 VPN）可去系统「设置 → VPN → AppRoute」关闭一次按需连接 |
@@ -200,8 +200,8 @@ open AppRoute.xcodeproj
 #### 5.2 配置按应用分流与规则集
 切换到 AppRoute 底部 **「分流」** Tab。应用绑定关系完全由 MDM 下发，**不支持在 App 内手动添加或绑定 App**：
 1. **直接读取描述文件已绑定的 App（无需配置任何 MDM 服务器账号 / API）**：
-   - 列表来源为 `NEAppProxyProviderManager.loadAllFromPreferences` 加载到的系统 VPN 配置，并通过运行时字段（`appRules` KVC / ivar 扫描，兼容 `NSSet`）提取其中已绑定的 App Bundle ID；iOS 沙盒不允许 App 直接打开 `.mobileconfig` 原文件，这是系统提供的配置读取通道。
-   - 部分 iOS 版本会对 `appRules` 的 getter 与 ivar 返回 `nil`，但 `-[NEAppProxyProviderManager description]` 描述文本仍完整包含 `appRules = ( matchSigningIdentifier = ... )`——桥接层会自动从 `description` 文本正则解析出全部 Bundle ID 作为兜底。列表**严格只显示描述文件里绑定的 App**（自动剔除扩展子进程），不再根据隧道转发日志混入观测到的 App。
+   - 列表来源为 `NETunnelProviderManager.loadAllFromPreferences` 加载到的系统 Per-App Packet Tunnel VPN 配置，并通过运行时字段（`copyAppRules` / `appRules` KVC / ivar 扫描，兼容 `NSSet`）提取其中已绑定的 App Bundle ID；iOS 沙盒不允许 App 直接打开 `.mobileconfig` 原文件，这是系统提供的配置读取通道。
+   - 部分 iOS 版本会对 `appRules` 的 getter 与 ivar 返回 `nil`，但 `-[NETunnelProviderManager description]` 描述文本仍完整包含 `appRules = ( matchSigningIdentifier = ... )`——桥接层会自动从 `description` 文本正则解析出全部 Bundle ID 作为兜底。列表**严格只显示描述文件里绑定的 App**（自动剔除扩展子进程），不再根据隧道转发日志混入观测到的 App。
    - MDM 后台刚调整关联时，点击分流页右上角 **「重新读取」** 即可重新加载系统 VPN 配置。
 2. **理解「描述文件已绑定」与历史保留规则**：
    - **描述文件已绑定**（绿）：出现在系统 VPN 配置的 `appRules` 中。若某 App 实际未关联 Per-App VPN（VPNUUID），流量不会进隧道，配节点也不会生效。若系统未返回可读绑定列表，页面显示空态提示，可点「重新读取」或在「诊断详情」查看运行时字段扫描。
@@ -254,16 +254,17 @@ AppRoute-iOS/
 │   ├── AppRoute.entitlements               # 主 App Entitlements（由脚本自动同步）
 │   ├── Info.plist
 │   └── Assets.xcassets/
-├── AppRouteProxy/                          # NEAppProxyProvider 网络扩展 (.appex)
-│   ├── AppProxyProvider.swift              # Per-App VPN TCP 转发、热更新与核心生命周期管理
-│   ├── UDPForwarder.swift                  # SOCKS5 UDP Associate 转发与 QUIC 443 过滤
+├── AppRouteProxy/                          # NEPacketTunnelProvider 网络扩展 (.appex, 50MB 内存预算)
+│   ├── PacketTunnelProvider.swift          # Per-App Packet Tunnel L3 读写循环、热更新与核心生命周期管理
 │   ├── TrafficTracker.swift                # 按 App / 节点维度的流量统计汇总
 │   ├── AppRouteProxy.entitlements          # 扩展 Entitlements（由脚本自动同步）
 │   └── Info.plist
 ├── Shared/                                 # 主 App 与扩展共享配置、流量与日志存储
 │   └── AppRouteConfig.swift
-├── Core/                                   # Go (sing-box) 核心、解析器、规则引擎与探测模块
-│   ├── core.go                             # sing-box 启停、内存限制与 TCP 测速
+├── Core/                                   # Go (gVisor + sing-box) 核心、解析器、规则引擎与探测模块
+│   ├── core.go                             # sing-box 启停、50MB 内存限制与 TCP 测速
+│   ├── tun_engine.go                       # gVisor L3/L4 协议栈、按 App 多节点直拨、SNI/Host 嗅探与 UDP 熔断
+│   ├── dns.go                              # 进程内分流 DNS（国内 AliDNS/DNSPod + 代理 DoH + IP 反查缓存）
 │   ├── parser.go                           # 多协议订阅与分享链接解析器
 │   ├── subscription_report.go              # 伪节点过滤与端点去重分析
 │   ├── rules.go                            # Shadowrocket .conf 编译与 sing-box rule_set 注入

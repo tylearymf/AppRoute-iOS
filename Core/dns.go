@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type dnsCacheItem struct {
@@ -48,7 +50,10 @@ var (
 	dnsTransMu sync.Mutex
 	dnsTrans   = make(map[string]*http.Transport)
 
-	dnsUpstreamSem = make(chan struct{}, 8)
+	outboundDoHTransMu sync.Mutex
+	outboundDoHTrans   = make(map[string]*http.Transport)
+
+	dnsUpstreamSem = make(chan struct{}, 16)
 
 	ipDomainMu    sync.Mutex
 	ipDomainCache = make(map[netip.Addr]ipDomainItem)
@@ -70,6 +75,14 @@ func ResetDNSTransports() {
 	for _, tr := range old {
 		tr.CloseIdleConnections()
 	}
+
+	outboundDoHTransMu.Lock()
+	oldOut := outboundDoHTrans
+	outboundDoHTrans = make(map[string]*http.Transport)
+	outboundDoHTransMu.Unlock()
+	for _, tr := range oldOut {
+		tr.CloseIdleConnections()
+	}
 }
 
 func ClearDNSCaches() {
@@ -78,7 +91,7 @@ func ClearDNSCaches() {
 	dnsCacheMu.Unlock()
 
 	ipDomainMu.Lock()
-	if len(ipDomainCache) > 128 {
+	if len(ipDomainCache) > 256 {
 		ipDomainCache = make(map[netip.Addr]ipDomainItem)
 	}
 	ipDomainMu.Unlock()
@@ -93,6 +106,16 @@ func ClearDNSCaches() {
 	}
 	dnsTransMu.Unlock()
 	for _, tr := range transList {
+		tr.CloseIdleConnections()
+	}
+
+	outboundDoHTransMu.Lock()
+	outList := make([]*http.Transport, 0, len(outboundDoHTrans))
+	for _, tr := range outboundDoHTrans {
+		outList = append(outList, tr)
+	}
+	outboundDoHTransMu.Unlock()
+	for _, tr := range outList {
 		tr.CloseIdleConnections()
 	}
 }
@@ -216,7 +239,7 @@ func storeDNSCache(key string, resp []byte, ttl time.Duration) {
 	}
 	dnsCacheMu.Lock()
 	defer dnsCacheMu.Unlock()
-	if len(dnsCache) > 192 {
+	if len(dnsCache) > 512 {
 		dnsCache = make(map[string]dnsCacheItem)
 	}
 	dnsCache[key] = dnsCacheItem{
@@ -391,7 +414,7 @@ func recordDNSAnswerIPs(qname string, resp []byte) {
 	exp := time.Now().Add(5 * time.Minute)
 	ipDomainMu.Lock()
 	defer ipDomainMu.Unlock()
-	if len(ipDomainCache) > 192 {
+	if len(ipDomainCache) > 512 {
 		ipDomainCache = make(map[netip.Addr]ipDomainItem)
 	}
 	for _, ip := range ips {
@@ -615,6 +638,174 @@ func getDoHTransport(socksAddr, username, password string) *http.Transport {
 		},
 	}
 	dnsTrans[key] = t
+	return t
+}
+
+// ResolveDNSPacketInProcess answers a raw wire DNS query directly inside Go (used by the
+// NEPacketTunnelProvider gVisor TUN stack), dialing proxy DoH directly via sing-box outbound
+// without hopping through loopback SOCKS5.
+// policyMode: "direct", "rule", or "global".
+func ResolveDNSPacketInProcess(dnsPacket []byte, policyMode string, nodeTag string) ([]byte, error) {
+	if len(dnsPacket) < 12 {
+		return nil, fmt.Errorf("invalid dns query packet (%d bytes)", len(dnsPacket))
+	}
+	qname, qtype, qEnd, qOK := parseDNSQuestion(dnsPacket)
+	policy := "proxy"
+	switch policyMode {
+	case "direct":
+		policy = "direct"
+	case "rule":
+		if qOK && qname != "" {
+			policy = DecideRoute(qname)
+		}
+	default:
+		policy = "proxy"
+	}
+
+	if policy == "reject" && qOK {
+		return synthesizeEmptyDNSResponse(dnsPacket, qEnd, 3), nil
+	}
+	if policy == "proxy" && qOK && (qtype == 28 || qtype == 65 || qtype == 64) {
+		return synthesizeEmptyDNSResponse(dnsPacket, qEnd, 0), nil
+	}
+
+	key := policy + "|" + string(dnsPacket[2:4]) + "|" + string(dnsPacket[12:])
+	if resp, ok := lookupDNSCache(key, dnsPacket); ok {
+		return resp, nil
+	}
+
+	dnsFlightMu.Lock()
+	if fl, exists := dnsFlights[key]; exists {
+		dnsFlightMu.Unlock()
+		<-fl.done
+		if fl.err != nil {
+			return nil, fl.err
+		}
+		return cloneWithID(fl.resp, dnsPacket), nil
+	}
+	fl := &dnsFlight{done: make(chan struct{})}
+	dnsFlights[key] = fl
+	dnsFlightMu.Unlock()
+
+	var resp []byte
+	var fetchErr error
+	if policy == "direct" {
+		resp, fetchErr = resolveDomesticDNS(dnsPacket)
+	} else {
+		resp, fetchErr = fetchProxyDNSViaOutboundWithFallback(dnsPacket, nodeTag)
+	}
+
+	dnsFlightMu.Lock()
+	fl.resp, fl.err = resp, fetchErr
+	delete(dnsFlights, key)
+	dnsFlightMu.Unlock()
+	close(fl.done)
+
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+	if qOK && qname != "" {
+		recordDNSAnswerIPs(qname, resp)
+	}
+	ttl := 45 * time.Second
+	if policy == "direct" {
+		ttl = 60 * time.Second
+	}
+	storeDNSCache(key, resp, ttl)
+	return cloneWithID(resp, dnsPacket), nil
+}
+
+func fetchProxyDNSViaOutboundWithFallback(dnsPacket []byte, nodeTag string) ([]byte, error) {
+	dnsUpstreamSem <- struct{}{}
+	defer func() { <-dnsUpstreamSem }()
+
+	var proxyErr error
+	if nodeTag != "" {
+		if _, ok := lookupBoxOutbound(nodeTag); ok {
+			transport := getOutboundDoHTransport(nodeTag)
+			ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+			defer cancel()
+
+			type res struct {
+				data []byte
+				err  error
+			}
+			endpoints := []string{
+				"https://cloudflare-dns.com/dns-query",
+				"https://dns.google/dns-query",
+			}
+			ch := make(chan res, len(endpoints))
+			for idx, ep := range endpoints {
+				endpoint := ep
+				delay := time.Duration(idx) * 250 * time.Millisecond
+				go func() {
+					if delay > 0 {
+						timer := time.NewTimer(delay)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							ch <- res{nil, ctx.Err()}
+							return
+						case <-timer.C:
+						}
+					}
+					d, err := dohQueryCtx(ctx, endpoint, dnsPacket, transport)
+					ch <- res{d, err}
+				}()
+			}
+			for i := 0; i < len(endpoints); i++ {
+				r := <-ch
+				if r.err == nil && len(r.data) >= 12 {
+					cancel()
+					return r.data, nil
+				}
+				proxyErr = r.err
+			}
+		}
+	}
+
+	if directResp, directErr := directDNSOverUDP(dnsPacket); directErr == nil {
+		return directResp, nil
+	}
+	if proxyErr != nil {
+		return nil, proxyErr
+	}
+	return nil, fmt.Errorf("in-process DNS resolve failed")
+}
+
+func getOutboundDoHTransport(nodeTag string) *http.Transport {
+	outboundDoHTransMu.Lock()
+	defer outboundDoHTransMu.Unlock()
+	if t, ok := outboundDoHTrans[nodeTag]; ok {
+		return t
+	}
+	tag := nodeTag
+	t := &http.Transport{
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
+		MaxConnsPerHost:       2,
+		IdleConnTimeout:       20 * time.Second,
+		TLSHandshakeTimeout:   2500 * time.Millisecond,
+		ResponseHeaderTimeout: 2500 * time.Millisecond,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialer, ok := lookupBoxOutbound(tag)
+			if !ok {
+				return nil, fmt.Errorf("outbound %s not running", tag)
+			}
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return nil, fmt.Errorf("bad port %s", portStr)
+			}
+			return dialer.DialContext(ctx, network, M.ParseSocksaddrHostPort(host, uint16(port)))
+		},
+	}
+	outboundDoHTrans[nodeTag] = t
 	return t
 }
 

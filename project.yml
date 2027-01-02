@@ -47,7 +47,7 @@ targets:
       path: AppRoute/AppRoute.entitlements
       properties:
         com.apple.developer.networking.networkextension:
-          - app-proxy-provider
+          - packet-tunnel-provider
         com.apple.security.application-groups:
           - group.com.approute.ios
 
@@ -75,6 +75,6 @@ targets:
       path: AppRouteProxy/AppRouteProxy.entitlements
       properties:
         com.apple.developer.networking.networkextension:
-          - app-proxy-provider
+          - packet-tunnel-provider
         com.apple.security.application-groups:
           - group.com.approute.ios

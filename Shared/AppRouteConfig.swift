@@ -1210,6 +1210,10 @@ public final class AppRouteStore {
         return writeRuntimeArtifactsUnlocked(for: cfg, in: dir)
     }
 
+    public func runtimeConfigFileURL() -> URL? {
+        containerURL()?.appendingPathComponent(AppRouteConstants.runtimeConfigFileName)
+    }
+
     public func runtimeSingBoxFileURL() -> URL? {
         containerURL()?.appendingPathComponent(AppRouteConstants.runtimeSingBoxFileName)
     }

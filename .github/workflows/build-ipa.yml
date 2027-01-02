@@ -59,11 +59,11 @@ jobs:
           export PATH="$PATH:$(go env GOPATH)/bin"
           cd Core
           go mod tidy
-          go test -tags="with_quic,with_utls" ./...
+          go test -tags="with_quic,with_utls,with_gvisor" ./...
           go get -tool golang.org/x/mobile/cmd/gobind@latest
           go get golang.org/x/mobile/bind@latest
           gomobile init
-          gomobile bind -v -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls" -ldflags="-s -w" -o AppRouteCore.xcframework .
+          gomobile bind -v -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls,with_gvisor" -ldflags="-s -w" -o AppRouteCore.xcframework .
           ls -lh AppRouteCore.xcframework
           echo "=== Exported Approutecore C functions ==="
           grep -E "FOUNDATION_EXPORT" AppRouteCore.xcframework/ios-arm64/AppRouteCore.framework/Headers/Approutecore.objc.h || true

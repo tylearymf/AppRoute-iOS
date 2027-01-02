@@ -56,7 +56,7 @@ def write_entitlements(path: pathlib.Path, app_group_id: str) -> None:
 <dict>
     <key>com.apple.developer.networking.networkextension</key>
     <array>
-        <string>app-proxy-provider</string>
+        <string>packet-tunnel-provider</string>
     </array>
     <key>com.apple.security.application-groups</key>
     <array>
@@ -131,6 +131,7 @@ def update_mobileconfig(path: pathlib.Path, cfg: dict) -> None:
 
     text = replace_plist_key(text, "VPNUUID", cfg["vpnUUID"], count=1)
     text = replace_plist_key(text, "VPNSubType", cfg["mainBundleId"], count=1)
+    text = replace_plist_key(text, "ProviderType", "packet-tunnel", count=1)
     text = replace_plist_key(text, "ProviderBundleIdentifier", cfg["proxyBundleId"], count=1)
 
     # Update inner and outer PayloadIdentifier while preserving suffixes

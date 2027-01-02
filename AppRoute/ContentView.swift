@@ -124,7 +124,8 @@ struct ContentView: View {
     @State private var vpnStatus: NEVPNStatus = .invalid
     @State private var lastDisconnectErrorText = "无"
     @State private var mdmProviderId = "-"
-    @State private var mdmManagers: [NEAppProxyProviderManager] = []
+    @State private var mdmManagers: [NETunnelProviderManager] = []
+    @State private var legacyAppProxyProfileDetected = false
     @State private var systemOnDemandEnabled = false
     @State private var mdmBoundAppIDs: [String] = []
     @State private var mdmBoundSafariDomains: [String] = []
@@ -676,6 +677,23 @@ struct ContentView: View {
                     metricTile("已绑定应用", "\(mdmDisplayApps.count)", "app.fill", GlassTheme.accent)
                     metricTile("可用节点", "\(config.nodes.count)", "server.rack", GlassTheme.accent)
                     metricTile("拦截日志", "\(logs.count)", "waveform", GlassTheme.accent)
+                }
+
+                if legacyAppProxyProfileDetected {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text(mdmManagers.isEmpty
+                             ? "检测到旧版 App Proxy MDM 配置：当前版本已升级为 Packet Tunnel（50 MB 内存上限）。请到 ManageEngine MDM 将该 Per-App VPN 策略的 Provider Type 改为 Packet Tunnel 并重新下发（无需改 Bundle ID 或重新关联 App）。"
+                             : "检测到残留的旧版 App Proxy MDM 配置：建议在 MDM 中移除旧 App Proxy 策略，仅保留 Packet Tunnel 策略以避免冲突。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 if mdmManagers.isEmpty {
@@ -1743,8 +1761,21 @@ struct ContentView: View {
                                 diagnosticRow(label: "主 Bundle ID", value: Bundle.main.bundleIdentifier ?? "-", isMono: true)
                                 diagnosticRow(label: "扩展 Bundle ID", value: appexBundleId, isMono: true)
                                 diagnosticRow(label: "MDM Provider ID", value: mdmProviderId, isMono: true)
+                                diagnosticRow(
+                                    label: "MDM 隧道类型",
+                                    value: !mdmManagers.isEmpty
+                                        ? "Packet Tunnel (50 MB 预算) ✅"
+                                        : (legacyAppProxyProfileDetected ? "旧版 App Proxy（需迁移为 Packet Tunnel）⚠️" : "待下发 Packet Tunnel"),
+                                    isAlert: legacyAppProxyProfileDetected
+                                )
                                 diagnosticRow(label: "签名 App ID", value: appexProvisionAppId, isMono: true)
                                 diagnosticRow(label: "最近断开 / 报错", value: lastDisconnectErrorText, isAlert: lastDisconnectErrorText != "无")
+                                if legacyAppProxyProfileDetected {
+                                    Text("检测到手机上仍装有旧版 App Proxy 类型的 MDM 描述文件。请登录 ManageEngine MDM，编辑现有 Per-App VPN 策略，将 Provider Type 从 App Proxy 切换为 Packet Tunnel 后保存并重新下发即可（Bundle ID、App Group 与已关联 App 全部无需改动）。")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 if !appGroupOK {
                                     Text("App Group 容器不可写：重签时主 App / 扩展二进制 Entitlements 里的 App Group 必须与描述文件一致，且该 Group 已在开发者后台绑定到 App ID。否则修改规则无法保存并同步给扩展。候选组：\(AppRouteConstants.appGroupCandidatesForDiagnostics().joined(separator: ", "))")
                                         .font(.caption2)
@@ -1987,7 +2018,7 @@ struct ContentView: View {
             guard let hb = extensionHeartbeat else { return false }
             return hb.version != AppRouteConstants.embeddedExtensionVersionDisplayString
         }()
-        return !appexPresent || !appGroupOK || lastDisconnectErrorText != "无" || verMismatch
+        return !appexPresent || !appGroupOK || lastDisconnectErrorText != "无" || verMismatch || legacyAppProxyProfileDetected
     }
 
     private var masterSubtitleText: String {
@@ -2250,45 +2281,54 @@ struct ContentView: View {
         appGroupOK = AppRouteStore.shared.isAppGroupAccessible()
         configWriteErrorText = AppRouteStore.shared.lastConfigWriteError() ?? "无"
 
-        NEAppProxyProviderManager.loadAllFromPreferences { managers, error in
-            DispatchQueue.main.async {
-                if let error {
-                    managerStatusText = "加载错误: \(error.localizedDescription)"
-                    mdmManagers = []
-                    mdmBoundAppIDs = []
-                    mdmBoundSafariDomains = []
-                    mdmManagerDebugInfo = ""
-                    vpnStatus = .invalid
-                    return
-                }
-                let list = managers ?? []
-                mdmManagers = list
-                mdmManagerDebugInfo = list.isEmpty ? "" : (list.map { String(describing: $0) }.joined(separator: "\n\n") + "\n\n--- 运行时字段扫描 ---\n" + AppRouteRuntimeDiagnostics(list))
-                mdmBoundAppIDs = AppRouteExtractVPNBoundIdentifiers(list)
-                var safariDomains: [String] = []
-                for domain in AppRouteExtractVPNSafariDomains(list) where !domain.isEmpty {
-                    if !safariDomains.contains(domain) { safariDomains.append(domain) }
-                }
-                mdmBoundSafariDomains = safariDomains
-                if list.isEmpty {
-                    managerStatusText = "权限正常 ✅（待安装 MDM 描述文件）"
-                    mdmProviderId = "-"
-                    vpnStatus = .disconnected
-                    systemOnDemandEnabled = false
-                } else {
-                    vpnStatus = list.first?.connection.status ?? .disconnected
-                    systemOnDemandEnabled = list.first?.isOnDemandEnabled ?? false
-                    updateManagerStatusSummary()
-                    if let proto = list.first?.protocolConfiguration as? NETunnelProviderProtocol {
-                        mdmProviderId = proto.providerBundleIdentifier ?? "(未指定)"
+        NETunnelProviderManager.loadAllFromPreferences { managers, error in
+            NEAppProxyProviderManager.loadAllFromPreferences { legacyManagers, _ in
+                DispatchQueue.main.async {
+                    let hasLegacyFromProxyAPI = !(legacyManagers ?? []).isEmpty
+                    if let error {
+                        managerStatusText = "加载错误: \(error.localizedDescription)"
+                        mdmManagers = []
+                        legacyAppProxyProfileDetected = hasLegacyFromProxyAPI
+                        mdmBoundAppIDs = []
+                        mdmBoundSafariDomains = []
+                        mdmManagerDebugInfo = ""
+                        vpnStatus = .invalid
+                        return
                     }
-                    list.first?.connection.fetchLastDisconnectError { err in
-                        DispatchQueue.main.async {
-                            if let err {
-                                let ns = err as NSError
-                                lastDisconnectErrorText = "[\(ns.domain):\(ns.code)] \(ns.localizedDescription)"
-                            } else {
-                                lastDisconnectErrorText = "无"
+                    let rawList = managers ?? []
+                    let hasLegacyInTunnelList = rawList.contains { $0 is NEAppProxyProviderManager }
+                    let list = rawList.filter { !($0 is NEAppProxyProviderManager) }
+                    legacyAppProxyProfileDetected = hasLegacyFromProxyAPI || hasLegacyInTunnelList
+                    mdmManagers = list
+                    mdmManagerDebugInfo = list.isEmpty ? "" : (list.map { String(describing: $0) }.joined(separator: "\n\n") + "\n\n--- 运行时字段扫描 ---\n" + AppRouteRuntimeDiagnostics(list))
+                    mdmBoundAppIDs = AppRouteExtractVPNBoundIdentifiers(list)
+                    var safariDomains: [String] = []
+                    for domain in AppRouteExtractVPNSafariDomains(list) where !domain.isEmpty {
+                        if !safariDomains.contains(domain) { safariDomains.append(domain) }
+                    }
+                    mdmBoundSafariDomains = safariDomains
+                    if list.isEmpty {
+                        managerStatusText = legacyAppProxyProfileDetected
+                            ? "检测到旧版 App Proxy 配置（请改为 Packet Tunnel）"
+                            : "权限正常 ✅（待安装 MDM 描述文件）"
+                        mdmProviderId = "-"
+                        vpnStatus = .disconnected
+                        systemOnDemandEnabled = false
+                    } else {
+                        vpnStatus = list.first?.connection.status ?? .disconnected
+                        systemOnDemandEnabled = list.first?.isOnDemandEnabled ?? false
+                        updateManagerStatusSummary()
+                        if let proto = list.first?.protocolConfiguration as? NETunnelProviderProtocol {
+                            mdmProviderId = proto.providerBundleIdentifier ?? "(未指定)"
+                        }
+                        list.first?.connection.fetchLastDisconnectError { err in
+                            DispatchQueue.main.async {
+                                if let err {
+                                    let ns = err as NSError
+                                    lastDisconnectErrorText = "[\(ns.domain):\(ns.code)] \(ns.localizedDescription)"
+                                } else {
+                                    lastDisconnectErrorText = "无"
+                                }
                             }
                         }
                     }
@@ -2324,6 +2364,23 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if legacyAppProxyProfileDetected {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text(mdmManagers.isEmpty
+                             ? "检测到旧版 App Proxy MDM 配置：当前版本已升级为 Packet Tunnel（50 MB 内存上限）。请到 ManageEngine MDM 将该 Per-App VPN 策略的 Provider Type 改为 Packet Tunnel 并重新下发（无需改 Bundle ID 或重新关联 App）。"
+                             : "检测到残留的旧版 App Proxy MDM 配置：建议在 MDM 中移除旧 App Proxy 策略，仅保留 Packet Tunnel 策略以避免冲突。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
 
                 if mdmManagers.isEmpty {
                     Text("尚未检测到 MDM Per-App VPN 描述文件，安装并下发后会在这里列出已绑定 App。")

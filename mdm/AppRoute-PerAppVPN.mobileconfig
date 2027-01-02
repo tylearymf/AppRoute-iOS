@@ -43,7 +43,7 @@
                 <key>RemoteAddress</key>
                 <string>127.0.0.1</string>
                 <key>ProviderType</key>
-                <string>app-proxy</string>
+                <string>packet-tunnel</string>
                 <key>ProviderBundleIdentifier</key>
                 <string>com.approute.ios.proxy</string>
             </dict>

@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
+	N "github.com/sagernet/sing/common/network"
 )
 
 var (
@@ -46,12 +47,11 @@ func startWithConfigBytes(configBytes []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// iOS NEAppProxyProvider (com.apple.networkextension.app-proxy) enforces a strict 15.0 MB
-	// process phys_footprint Jetsam limit (verified on-device: 7.7 MB resident + 7.3 MB headroom).
-	// Keep Go's soft heap/runtime ceiling at 7 MB with aggressive GC so total resident footprint
-	// (Go + Swift + Network.framework) stays safely below 12 MB under burst traffic.
-	debug.SetMemoryLimit(7 * 1024 * 1024)
-	debug.SetGCPercent(10)
+	// iOS NEPacketTunnelProvider (com.apple.networkextension.packet-tunnel) provides a 50.0 MB
+	// Jetsam memory budget. Keep Go's soft heap/runtime ceiling at 30 MB with responsive GC so
+	// total resident footprint (Go + gVisor + Swift) stays comfortably under 50 MB even under heavy bursts.
+	debug.SetMemoryLimit(30 * 1024 * 1024)
+	debug.SetGCPercent(20)
 
 	stopLocked()
 
@@ -115,6 +115,20 @@ func IsRunning() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	return instance != nil
+}
+
+// lookupBoxOutbound returns a running sing-box outbound dialer by tag for in-process TUN forwarding.
+func lookupBoxOutbound(tag string) (N.Dialer, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	if instance == nil || tag == "" {
+		return nil, false
+	}
+	out, ok := instance.Outbound().Outbound(tag)
+	if !ok || out == nil {
+		return nil, false
+	}
+	return out, true
 }
 
 // TrimMemory proactively releases Go DNS caches, idle DoH sockets, and unused heap pages

@@ -26,7 +26,7 @@ var embeddedCNIPv4 string
 
 const (
 	maxRuleSetFetchBytes = 2 * 1024 * 1024 // 2 MB per remote RULE-SET
-	maxRulesPerBucket    = 15000           // Safety cap for iOS 15MB NEAppProxyProvider Jetsam limit
+	maxRulesPerBucket    = 40000           // Safety cap for iOS 50MB NEPacketTunnelProvider budget
 	maxOrderedStages     = 32              // Safety cap on inline rule_set stages
 )
 
@@ -1241,7 +1241,7 @@ func lookupDomainRouteCache(host string) (string, bool) {
 func storeDomainRouteCache(host, policy string) {
 	domainRouteCacheMu.Lock()
 	defer domainRouteCacheMu.Unlock()
-	if len(domainRouteCache) >= 512 {
+	if len(domainRouteCache) >= 2048 {
 		domainRouteCache = make(map[string]routeCacheEntry)
 	}
 	domainRouteCache[host] = routeCacheEntry{

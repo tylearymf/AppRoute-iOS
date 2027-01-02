@@ -3,6 +3,10 @@
 #import <mach/mach.h>
 #import <os/proc.h>
 
+@interface NSObject (AppRouteNECompat)
+- (nullable NSArray *)copyAppRules;
+@end
+
 static id ARE_SafeKVC(id obj, NSString *key) {
     if (!obj || ![obj isKindOfClass:[NSObject class]]) return nil;
     NSString *trimmed = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -106,6 +110,14 @@ static BOOL ARE_RuleArrayLooksLikeRules(NSArray *arr) {
 static NSArray *ARE_RuleArraysFromManager(id manager) {
     if (!manager) return @[];
     NSMutableArray *candidates = [NSMutableArray array];
+    if ([manager respondsToSelector:@selector(copyAppRules)]) {
+        @try {
+            NSArray *copied = [manager copyAppRules];
+            NSArray *v = ARE_AsArray(copied);
+            if (v && ![candidates containsObject:v]) [candidates addObject:v];
+        } @catch (__unused NSException *e) {
+        }
+    }
     for (NSString *key in @[ @"appRules", @"applicationRules", @"appProxyRules" ]) {
         id v = ARE_AsArray(ARE_SafeKVC(manager, key));
         if (v && ![candidates containsObject:v]) [candidates addObject:v];

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-A **per-app (Bundle ID) multi-node proxy router** for iOS powered by Apple's official `NEAppProxyProvider` (Per-App VPN) and an embedded `sing-box` Go core.
+A **per-app (Bundle ID) multi-node proxy router** for iOS powered by Apple's official `NEPacketTunnelProvider` (Per-App Packet Tunnel VPN, 50 MB Jetsam ceiling) and an embedded `gVisor` + `sing-box` Go core.
 
 Assign different outbound proxy nodes to individual iOS apps (such as Safari, Chrome, Edge, Telegram, YouTube, ChatGPT, etc.) and choose **Direct**, **Rule-Based Split**, or **Global Proxy** independently per app. Disabled rules and unconfigured apps follow your **Default Fallback Policy** (`DIRECT` by default, or any proxy node / local VPN port).
 
@@ -13,7 +13,7 @@ Assign different outbound proxy nodes to individual iOS apps (such as Safari, Ch
 - **Per-App (Bundle ID) Routing with 3 Modes**: Bind each app to its own outbound node and choose **`DIRECT`**, **`RULE` (Shadowrocket rules)**, or **`GLOBAL` (proxy all)** per app, plus a configurable **Default Fallback Policy**.
 - **Built-in Shadowrocket `.conf` Rule Engine**: Ships with an offline `sr_top500_whitelist` + `GEOIP,CN` ruleset, one-tap online rule presets, custom `.conf` URL/file/text import, and automatic remote `RULE-SET` expansion.
 - **Master Switch & Standby Direct Passthrough**: Fresh installs start with the **AppRoute Master Switch** OFF so `sing-box` only runs when enabled. Turning it OFF stops the core and closes active flows (or drops to pure direct passthrough if MDM locks On-Demand), making coexistence with other VPN apps effortless.
-- **Embedded `sing-box` Core with TCP & UDP Forwarding**: Compiles `sing-box` (v1.11) into `AppRouteCore.xcframework` via `gomobile` with a strict 30MB soft memory limit and aggressive GC to stay safely under iOS NetworkExtension's 50MB Jetsam ceiling. Supports TCP and SOCKS5 UDP Associate forwarding, with UDP 443 (QUIC → TCP fallback) blocking enabled by default.
+- **Embedded `gVisor` + `sing-box` Core with In-Process TCP/UDP/DNS Forwarding**: Compiles `gVisor` + `sing-box` (v1.11) into `AppRouteCore.xcframework` via `gomobile` with a strict 30MB soft memory limit and responsive GC to stay safely under iOS `NEPacketTunnelProvider`'s 50MB Jetsam ceiling. Identifies per-app traffic via `NEPacket.metadata.sourceAppSigningIdentifier`, dials bound outbounds directly in-process with split-DNS and TLS SNI / HTTP Host sniffing, and rejects proxied UDP 443 via ICMP Port Unreachable for instant QUIC → TCP fallback.
 - **Multi-Protocol & Multi-Subscription Health**: Supports Clash YAML, Base64 subscriptions, single/batch share URIs (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`, `SOCKS5`, `HTTP`), manual SOCKS5/HTTP entry, and one-tap TCP latency testing. Tracks `subscription-userinfo` traffic quota and expiration per source, filters pseudo info nodes, deduplicates identical endpoints, auto-refreshes stale (>24h) subscriptions on foreground, and guards against abnormal node-count drops.
 - **Local VPN Port Scanner**: Scans `127.0.0.1` ports `1–65535` (automatically skipping AppRoute's embedded port `10808`), verifies real Google `generate_204` connectivity, and lets you add verified local SOCKS5/HTTP VPN ports as a regular node or Default Fallback in one tap.
 - **Hot Reload & Active Flow Termination**: Changing an app's mode or outbound node notifies the extension via `sendProviderMessage` to reload configuration and immediately close existing connections for that Bundle ID.
@@ -28,9 +28,9 @@ Make sure you have the following ready before building and deploying:
 
 | Requirement | Details |
 | --- | --- |
-| **iOS Device** | **Physical device running iOS 17.0+** (`NEAppProxyProvider` cannot run end-to-end on the iOS Simulator). |
-| **Signing Certificate & Provisioning Profiles** | Create **explicit App IDs** (⚠️ **Wildcard `*` profiles are NOT supported**) for BOTH the host app and `AppRouteProxy.appex`, enable both entitlements below on both App IDs, and regenerate their profiles:<br>1. `com.apple.developer.networking.networkextension` (`app-proxy-provider`)<br>2. `com.apple.security.application-groups` (bound to the **same** App Group ID)<br>⚠️ Free personal Apple ID certificates do **not** include `app-proxy-provider`. A paid Apple Developer account or a certificate/profile with NetworkExtension capabilities is required. |
-| **MDM Platform** | Apple requires `NEAppProxyProvider` (Per-App VPN) to be deployed via an MDM `com.apple.vpn.managed.applayer` profile with target apps managed and mapped to the same `VPNUUID`.<br>Recommended: **[ManageEngine Mobile Device Manager Plus Cloud](https://www.manageengine.com/mobile-device-management/free-mdm-software.html)** (free forever for up to 25 devices, cloud-hosted; APNs push cert only requires a regular free Apple ID and is valid for 1 year). |
+| **iOS Device** | **Physical device running iOS 17.0+** (`NEPacketTunnelProvider` cannot run end-to-end on the iOS Simulator). |
+| **Signing Certificate & Provisioning Profiles** | Create **explicit App IDs** (⚠️ **Wildcard `*` profiles are NOT supported**) for BOTH the host app and `AppRouteProxy.appex`, enable both entitlements below on both App IDs, and regenerate their profiles:<br>1. `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`)<br>2. `com.apple.security.application-groups` (bound to the **same** App Group ID)<br>⚠️ Free personal Apple ID certificates do **not** include `packet-tunnel-provider`. A paid Apple Developer account or a certificate/profile with NetworkExtension capabilities is required. |
+| **MDM Platform** | Apple requires Per-App Packet Tunnel VPN to be deployed via an MDM `com.apple.vpn.managed.applayer` (`ProviderType = packet-tunnel`) profile with target apps managed and mapped to the same `VPNUUID`.<br>Recommended: **[ManageEngine Mobile Device Manager Plus Cloud](https://www.manageengine.com/mobile-device-management/free-mdm-software.html)** (free forever for up to 25 devices, cloud-hosted; APNs push cert only requires a regular free Apple ID and is valid for 1 year). |
 | **Proxy Nodes / Subscriptions** | At least one working subscription URL (Clash YAML / Base64), share URI (VLESS / Trojan / VMess / SS / Hysteria2 / SOCKS5 / HTTP), or an active local proxy port. |
 | **Build Environment (choose one)** | - **Option A (Recommended, no Mac required)**: Use the included GitHub Actions workflow to build an unsigned IPA.<br>- **Option B (Local macOS)**: Xcode 16+, Go 1.24+, Python 3, `xcodegen`, `gomobile`. |
 
@@ -90,7 +90,7 @@ go mod tidy
 go get -tool golang.org/x/mobile/cmd/gobind@latest
 go get golang.org/x/mobile/bind@latest
 gomobile init
-gomobile bind -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls" -ldflags="-s -w" -o AppRouteCore.xcframework .
+gomobile bind -target=ios/arm64 -iosversion=17.0 -tags="with_quic,with_utls,with_gvisor" -ldflags="-s -w" -o AppRouteCore.xcframework .
 cd ..
 
 # 3. Generate and open the Xcode project
@@ -146,7 +146,7 @@ Recommended platform: **[ManageEngine Mobile Device Manager Plus Cloud](https://
 
 #### 4.3 Add Target Apps to the App Repository
 > **Notes**:
-> - iOS only routes traffic through `NEAppProxyProvider` for **Managed Apps** associated with a Per-App VPN profile.
+> - iOS only routes traffic through `NEPacketTunnelProvider` for **Managed Apps** associated with a Per-App VPN profile.
 > - **Safari is a built-in system app and cannot be added via App Repository**; Safari routing is controlled solely by **`Safari Domains`** in Step 4.4 and applies only to the listed domains.
 
 1. Go to **Device Management → App Repository → Add App → Apple Store App**.
@@ -165,7 +165,7 @@ When using ManageEngine, **always use its native Per-App VPN form** so you can l
 | **Connection Type** | **`Custom SSL`** | Required for custom Network Extensions |
 | **Identifier** (Host App Bundle ID / `VPNSubType`) | Your **Main Bundle ID** from Step 3 (default: `com.approute.ios`) | Must exactly match the signed host app Bundle ID |
 | **Provider Bundle Identifier** (Extension Bundle ID) | Your **Extension Bundle ID** from Step 3 (default: `com.approute.ios.proxy`) | Must exactly match `AppRouteProxy.appex` (**critical — do not leave blank**) |
-| **Provider Type** | **`App Proxy`** (`app-proxy`) | ⚠️ Must be **App Proxy** (not Packet Tunnel) |
+| **Provider Type** | **`Packet Tunnel`** (`packet-tunnel`) | ⚠️ Must be **Packet Tunnel** (50 MB extension memory budget; do not select App Proxy) |
 | **Server Name / IP Address** | `127.0.0.1` | Placeholder address; actual routing is handled by embedded `sing-box` |
 | **Authentication Type / Account / Password** | `Password` (if required, enter any placeholder such as `approute`) | Not used by the extension for authentication |
 | **Connect Automatically / On-Demand Match App** | **Enabled** (matches `.mobileconfig` default) | Automatically wakes the extension when a linked app opens; toggling the **AppRoute Master Switch** automatically attempts to enable/disable system On-Demand as well. If MDM locks On-Demand when you turn the Master Switch OFF, the extension stops `sing-box` and switches to pure direct passthrough; to completely release flows for another VPN, toggle Connect On Demand off once in iOS **Settings → VPN → AppRoute** |
@@ -247,16 +247,17 @@ AppRoute-iOS/
 │   ├── AppRoute.entitlements               # Host app entitlements (auto-synced)
 │   ├── Info.plist
 │   └── Assets.xcassets/
-├── AppRouteProxy/                          # NEAppProxyProvider Network Extension (.appex)
-│   ├── AppProxyProvider.swift              # Per-App VPN TCP forwarding, hot reload & core lifecycle
-│   ├── UDPForwarder.swift                  # SOCKS5 UDP Associate forwarding & QUIC 443 filtering
+├── AppRouteProxy/                          # NEPacketTunnelProvider Network Extension (.appex, 50MB ceiling)
+│   ├── PacketTunnelProvider.swift          # Per-App Packet Tunnel L3 I/O loop, hot reload & core lifecycle
 │   ├── TrafficTracker.swift                # Per-app and per-node traffic accounting
 │   ├── AppRouteProxy.entitlements          # Extension entitlements (auto-synced)
 │   └── Info.plist
 ├── Shared/                                 # Shared config, traffic stats & flow log store
 │   └── AppRouteConfig.swift
-├── Core/                                   # Embedded Go (sing-box) core, parser, rules & probe
-│   ├── core.go                             # sing-box lifecycle, memory limits & TCP latency test
+├── Core/                                   # Embedded Go (gVisor + sing-box) core, parser, rules & probe
+│   ├── core.go                             # sing-box lifecycle, 50MB memory limits & TCP latency test
+│   ├── tun_engine.go                       # gVisor L3/L4 stack, per-app outbound dialing, SNI/Host sniffing & UDP circuit breaker
+│   ├── dns.go                              # In-process split-DNS (AliDNS/DNSPod + proxied DoH + IP->domain cache)
 │   ├── parser.go                           # Multi-protocol subscription & share URI parser
 │   ├── subscription_report.go              # Pseudo-node filtering & endpoint deduplication
 │   ├── rules.go                            # Shadowrocket .conf compiler & sing-box rule_set injection
